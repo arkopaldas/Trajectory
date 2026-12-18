@@ -9,58 +9,52 @@ What it does
 Inputs : the schema CSV (INPUT_FILE, header only, from Datasets/Schemas) and the constants in config.py.
 Output : Datasets/Results/<MAX_INSTANCES> Trajectories/Simple Model Result.csv
          (read later by Neural Networks/train_simple.py and Verification/verify_simple.py)
-Run    : python simple.py          (from inside the Generators folder, because config / progress are imported locally)
+Run    : python simple.py          (from inside the Generators folder, because config / common / progress are imported locally)
+Related: Controllers/smt_simple.py is the same model for ONE start region, with plots and an independent check.
 
 Row format (see Datasets/Schemas/README.md for the column-by-column description):
     STATUS = "SAT" (trajectory found) or "UNSAT" (none exists / none within the horizon).
     DATA POINTS = str(list of dicts) with keys t, x, y, vx, vy; vx / vy of the last point are None (no control after
-    the final state). Use ast.literal_eval to turn the string back into Python objects.
+    the final state). Use ast.literal_eval (or common.parser) to turn the string back into Python objects.
 """
-import os
-import ast
 import math
 import time
-import random
 from z3 import *
-import pandas as pd
-from progress import progress
-from multiprocessing import Pool
 
 from config import (
-    OPTIMIZE, MARGIN, TIME_BOUND, MAX_INSTANCES, EPSILON, NUM_WORKERS,
+    OPTIMIZE, MARGIN, TIME_BOUND, MAX_INSTANCES, EPSILON, SEED, NUM_WORKERS,
     START_REGION, GOAL_REGION, OBSTACLES,
     SIMPLE_DT as DT, SIMPLE_T as T, SIMPLE_VMIN as VMIN, SIMPLE_VMAX as VMAX,
     INPUT_FILE_SIMPLE as INPUT_FILE, OUTPUT_FILE_SIMPLE as OUTPUT_FILE
 )
+from common import box_ranges, generate_points, run_generation
 
-# Turns a cell that holds a Python literal stored as text (e.g. the DATA POINTS column) back into an object.
-# Returns None for empty or malformed cells. (Helper for analysis code; not used by the generator itself.)
-def parser(s):
-    if pd.isna(s):
-        return None
-    try:
-        val = ast.literal_eval(s)
-        return val
-    except (ValueError, SyntaxError):
-        return None
+# Z3 condition: the point (x, y) lies inside the closed rectangle rect = (x1, y1, x2, y2).
+def inside_rect(x, y, rect):
+    x1, y1, x2, y2 = rect
+    return And(x >= x1, x <= x2, y >= y1, y <= y2)
 
-# Rejection sampling of start points: draw uniform random points in `region` and keep a point only if it is at least
-# `offset` away from every point kept so far, so that no two instances start (almost) at the same place.
-# Gives up after `attempts` draws and then returns fewer than `n` points (a message is printed).
-# NOTE: the distance check against all previous points makes this O(n^2); for 100000 points it takes a while.
-def generate_points(region=START_REGION, n=MAX_INSTANCES, offset=EPSILON, attempts=1000000):
-    xmin, ymin, xmax, ymax = region
-    points = []
-    check = 0
-    while len(points) < n and check <= attempts:
-        x = random.uniform(xmin, xmax)
-        y = random.uniform(ymin, ymax)
-        if all(math.hypot(x - px, y - py) >= offset for px, py in points):
-            points.append((x, y))
-        check = check + 1
-    if len(points) < n:
-        print(f"Could only place {len(points)} points. Try reducing n, offset, or region size.")
-    return points
+# Z3 condition: (x, y) is outside the rectangle inflated by `margin` on every side (left of / right of / below / above).
+def outside_rect(x, y, rect, margin=0.0):
+    x1, y1, x2, y2 = rect
+    return Or(x < x1 - margin, x > x2 + margin, y < y1 - margin, y > y2 + margin)
+
+# Reads the value of a Z3 variable from a model as a plain Python number (Z3 stores exact rationals).
+def get_val(model, var):
+    val = model.evaluate(var, model_completion=True)
+    if val is None:
+        return None
+    if val.is_int():
+        return val.as_long()
+    return float(val.as_fraction())
+
+# Encodes |expr| for the minimisation: a fresh real variable with var >= expr, var >= -expr and var >= 0.
+def linearizer(opt, expr, prefix, step):
+    var = Real(f"{prefix}_{step}")
+    opt.add(var >= expr)
+    opt.add(var >= -expr)
+    opt.add(var >= 0)
+    return var
 
 # Worker entry point for multiprocessing.Pool: unpacks (index, (x, y)), solves that start point and returns
 # (index, result_dict). The start 'region' passed to the solver is degenerate (x, y, x, y), i.e. a single fixed point.
@@ -81,39 +75,11 @@ def solve_instance(args):
     return (i, result)
 
 # Builds and solves the SMT problem for ONE start region and returns a dict with one entry per CSV column.
-# Build/solve/total timings are measured in milliseconds. The encoding is the same as in Controllers/smt_simple.py;
-# the helper functions are defined inside so that every worker process is self-contained.
+# Build/solve/total timings are measured in milliseconds. The encoding is the same as in Controllers/smt_simple.py.
 def simple_solver(time_bound, dt, vmin, vmax, margin, start, goal, obstacles, optimize=True):
     start_time = time.time()
     # Number of time steps (horizon / step size, rounded up).
     T_local = math.ceil(time_bound / dt)
-
-    # Z3 condition: point inside the closed rectangle.
-    def inside_rect(x_v, y_v, rect):
-        x1, y1, x2, y2 = rect
-        return And(x_v >= x1, x_v <= x2, y_v >= y1, y_v <= y2)
-
-    # Z3 condition: point outside the rectangle inflated by margin_v (outside one of its four inflated sides).
-    def outside_rect(x_v, y_v, rect, margin_v=0.0):
-        x1, y1, x2, y2 = rect
-        return Or(x_v < x1 - margin_v, x_v > x2 + margin_v, y_v < y1 - margin_v, y_v > y2 + margin_v)
-
-    # Reads a Z3 model value as a plain Python number.
-    def get_val(model, var):
-        val = model.evaluate(var, model_completion=True)
-        if val is None:
-            return None
-        if val.is_int():
-            return val.as_long()
-        return float(val.as_fraction())
-
-    # Encodes |expr| through a helper variable (var >= expr, var >= -expr, var >= 0); minimising var gives |expr|.
-    def linearizer(opt_v, expr, prefix, step):
-        var = Real(f"{prefix}_{step}")
-        opt_v.add(var >= expr)
-        opt_v.add(var >= -expr)
-        opt_v.add(var >= 0)
-        return var
 
     # Variables: positions x_0..x_T, y_0..y_T and velocities vx_0..vx_(T-1), vy_0..vy_(T-1).
     opt = Optimize()
@@ -200,32 +166,6 @@ def simple_solver(time_bound, dt, vmin, vmax, margin, start, goal, obstacles, op
 
 # ---- Main: generate start points, solve in parallel, write the CSV ----
 if __name__ == "__main__":
-    # Load the (header-only) schema CSV: it fixes the column order of the result file. Missing result columns are added and
-    # made 'object' typed so that they can hold lists / strings / None.
-    df = pd.read_csv(INPUT_FILE)
-    result_cols = ['STATUS', 'TOTAL STEPS', 'LENGTH', 'BUILD TIME (ms)', 'SOLVE TIME (ms)', 'TOTAL TIME (ms)', 'DATA POINTS']
-    for col in result_cols:
-        if col not in df.columns:
-            df[col] = None
-        df[col] = df[col].astype('object')
-
     # One start point per instance. The enumerate index becomes the CSV row number.
-    initial_points = generate_points(START_REGION, MAX_INSTANCES, EPSILON)
-    print(f"\nUsing {NUM_WORKERS} workers\n")
-    inputs = list(enumerate(initial_points))
-    results = []
-    # Solve all instances in parallel; imap_unordered hands back results as soon as any worker finishes one.
-    # chunksize=1 because individual solves can differ a lot in duration.
-    with Pool(processes=NUM_WORKERS) as pool:
-        for result in progress(pool.imap_unordered(solve_instance, inputs, chunksize=1), total=len(inputs), desc="Solving Instances"):
-            results.append(result)
-    print(f"\nAll instances are solved\n")
-    # Write each result into row i of the table (assigning to a new row label appends the row).
-    for i, result in progress(results, total=len(results), desc="Writing Results"):
-        for key, val in result.items():
-            df.loc[i, key] = val
-
-    # Create the output folder if it does not exist yet and save the CSV.
-    os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
-    df.to_csv(OUTPUT_FILE, index=False)
-    print(f"\nAll results are saved to successfully ^_^ !")
+    initial_points = generate_points(box_ranges(START_REGION), MAX_INSTANCES, EPSILON, seed=SEED)
+    run_generation(solve_instance, initial_points, INPUT_FILE, OUTPUT_FILE, NUM_WORKERS)
