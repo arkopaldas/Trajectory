@@ -4,30 +4,32 @@ True model:   x' = x + v cos(theta) dt,   y' = y + v sin(theta) dt,   theta' = t
 MILP model:   cos(theta) and sin(theta) cannot be used in a linear program, so the heading is cut into bins of width
               DTHETA. In each step exactly one bin is selected (binary s) and the bin-centre cos/sin is used.
               The step is therefore only an APPROXIMATION of the true dynamics, which is why the datasets produced
-              from this formulation have approximate headings (the neural-network training and the verifier use the
-              true dynamics instead).
+              from this formulation have approximate headings (the neural-network training and the verifier use
+              the true dynamics instead).
 Problem:      start in START_REGION, end in GOAL_REGION, keep MARGIN away from every obstacle, respect the control
               and heading bounds, minimise the (Manhattan) path length if OPTIMIZE.
-Solver:       PuLP with HiGHS (preferred) and CBC as fallback.
+Solver:       PuLP with HiGHS (preferred) and CBC as fallback (see common.py).
 
-Run:          python milp_unicycle.py      (shows a matplotlib figure and prints a timing summary)
+Run:          python milp_unicycle.py      (shows a matplotlib figure, saves a PNG and a GIF to Outputs/, prints an
+              independent constraint check and a timing summary)
 Related:      Generators/unicycle.py is the same formulation wrapped in a function for many start points.
 """
 import math
 import time
 import pulp
 import numpy as np
-import matplotlib.pyplot as plt
-from pulp import PulpSolverError
 
 # Problem constants come from the local config.py.
 from config import (
-    OPTIMIZE, MARGIN, TIME_BOUND, DEG2RAD, START_REGION, GOAL_REGION, OBSTACLES,
-    MILP_DT as DT, MILP_T as T, MILP_DTHETA as DTHETA,
-    MILP_VMIN as VMIN, MILP_VMAX as VMAX,
-    MILP_WMIN as WMIN, MILP_WMAX as WMAX,
-    MILP_THMIN as THMIN, MILP_THMAX as THMAX
+    OPTIMIZE, MARGIN, START_REGION, GOAL_REGION, OBSTACLES, SOLVER_TIME_LIMIT,
+    UNICYCLE_TIME_BOUND as TIME_BOUND, UNICYCLE_DT as DT, UNICYCLE_T as T, UNICYCLE_DTHETA as DTHETA,
+    UNICYCLE_VMIN as VMIN, UNICYCLE_VMAX as VMAX,
+    UNICYCLE_WMIN as WMIN, UNICYCLE_WMAX as WMAX,
+    UNICYCLE_THMIN as THMIN, UNICYCLE_THMAX as THMAX
 )
+# Shared helpers (solver, obstacle constraints, L1 helper, plotting, timing) and the independent checker.
+from common import (solve_problem, add_obstacle_avoidance, add_abs, plot_board_path, animate_board, print_timing)
+from checks import check_unicycle, print_report
 
 # Wall-clock start, used for the timing summary at the bottom of the script.
 start_time = time.time()
@@ -89,21 +91,9 @@ for t in range(T+1):
     prob += theta[t] >= THMIN
     prob += theta[t] <= THMAX
 
-    # Obstacle avoidance (big-M). For each obstacle and each step four binaries b1..b4 are created and exactly one of them
-    # must be 0 (their sum is 3). A binary equal to 0 switches ON the constraint it belongs to, a binary equal to 1
-    # relaxes it by the big-M. So the point must be (b1) left of, (b2) right of, (b3) below or (b4) above the obstacle,
-    # in each case by at least MARGIN.
-    for (x1,y1,x2,y2) in OBSTACLES:
-        b1 = pulp.LpVariable(f"obs_{t}_{x1}_{y1}_{x2}_{y2}_b1", cat="Binary")
-        b2 = pulp.LpVariable(f"obs_{t}_{x1}_{y1}_{x2}_{y2}_b2", cat="Binary")
-        b3 = pulp.LpVariable(f"obs_{t}_{x1}_{y1}_{x2}_{y2}_b3", cat="Binary")
-        b4 = pulp.LpVariable(f"obs_{t}_{x1}_{y1}_{x2}_{y2}_b4", cat="Binary")
-        # Exactly one of the four 'sides' is enforced.
-        prob += b1 + b2 + b3 + b4 == 3
-        prob += x[t] <= (x1 - MARGIN) + Mx * (b1)
-        prob += x[t] >= (x2 + MARGIN) - Mx * (b2)
-        prob += y[t] <= (y1 - MARGIN) + My * (b3)
-        prob += y[t] >= (y2 + MARGIN) - My * (b4)
+    # Obstacle avoidance (big-M, see common.add_obstacle_avoidance): the point must be left of, right of, below or above
+    # every obstacle by at least MARGIN.
+    add_obstacle_avoidance(prob, t, x[t], y[t], OBSTACLES, MARGIN, Mx, My)
 
     # Controls exist for t = 0..T-1 only.
     if t < T:
@@ -131,14 +121,8 @@ for t in range(T+1):
         # Heading update (exact and linear in omega).
         prob += theta[t+1] == theta[t] + omega[t] * DT
         # Absolute step lengths for the objective (same trick as the 'linearizer' in smt_simple.py).
-        dx = x[t+1] - x[t]
-        dy = y[t+1] - y[t]
-        prob += adx[t] >= dx
-        prob += adx[t] >= -dx
-        prob += adx[t] >= 0
-        prob += ady[t] >= dy
-        prob += ady[t] >= -dy
-        prob += ady[t] >= 0
+        add_abs(prob, adx[t], x[t+1] - x[t])
+        add_abs(prob, ady[t], y[t+1] - y[t])
 
 # ---- Objective ----
 # Minimise the summed Manhattan path length, or (OPTIMIZE False) just look for any feasible solution.
@@ -147,57 +131,37 @@ if OPTIMIZE:
 else:
     prob += 0
 
-# ---- Solve: try HiGHS first, fall back to the CBC solver that ships with PuLP if HiGHS is not available ----
+# ---- Solve ----
 solve_start = time.time()
-used_solver = None
-try:
-    prob.solve(pulp.HiGHS_CMD(msg=False))
-    used_solver = "HiGHS"
-except (PulpSolverError, Exception) as e:
-    prob.solve(pulp.PULP_CBC_CMD(msg=False))
-    used_solver = "CBC (fallback)"
+used_solver, status = solve_problem(prob, SOLVER_TIME_LIMIT)
 solve_end = time.time()
 
 # ---- Report ----
-status = pulp.LpStatus[prob.status]
 print("Solver used:", used_solver)
 print("Solver status:", status)
 
-# A solution exists: print the path length and plot the path with the environment.
-if status in ("Optimal", "Feasible"):
-    trajectory = [(pulp.value(x[t]), pulp.value(y[t])) for t in range(T+1)]
+# A solution exists: print the path length, check it independently and plot the path with the environment.
+if status in ("Optimal", "Feasible (time limit)") and pulp.value(x[0]) is not None:
+    X = np.array([[pulp.value(x[t]), pulp.value(y[t]), pulp.value(theta[t])] for t in range(T+1)])
+    U = np.array([[pulp.value(v[t]), pulp.value(omega[t])] for t in range(T)])
     total_length = sum((pulp.value(adx[t]) + pulp.value(ady[t])) for t in range(T))
     print(f"Trajectory found with length ≈ {total_length:.6f}")
     print(f"Total steps (T) = {T}, total time = {T*DT}")
 
-    fig, ax = plt.subplots(figsize=(6,6))
-    # Obstacles (hatched = inflated by MARGIN), start region (green), goal region (blue), path (black).
-    for (x1, y1, x2, y2) in OBSTACLES:
-        ax.add_patch(plt.Rectangle((x1-MARGIN, y1-MARGIN), (x2-x1)+2*MARGIN, (y2-y1)+2*MARGIN, color='red', alpha=0.3, hatch="///"))
-        ax.add_patch(plt.Rectangle((x1, y1), x2-x1, y2-y1, color='red', alpha=0.5))
+    # Independent check of the returned trajectory (replays the bin model, re-checks every constraint, compares with
+    # the true unicycle).
+    print_report(check_unicycle(X, U, DT, START_REGION, GOAL_REGION, OBSTACLES, MARGIN, VMIN, VMAX, WMIN, WMAX,
+                                THMIN, THMAX, DTHETA, reported_cost=total_length if OPTIMIZE else None),
+                 "Unicycle: independent check")
 
-    ax.add_patch(plt.Rectangle((sx1, sy1), sx2-sx1, sy2-sy1, color='green', alpha=0.5))
-    ax.add_patch(plt.Rectangle((gx1, gy1), gx2-gx1, gy2-gy1, color='blue', alpha=0.5))
-
-    xs = [pt[0] for pt in trajectory]
-    ys = [pt[1] for pt in trajectory]
-    ax.plot(xs, ys, marker='o', color='black', linewidth=1, markersize=2)
-    ax.set_xlim(0, GOAL_REGION[2])
-    ax.set_ylim(0, GOAL_REGION[3])
-    ax.set_aspect('equal')
-    ax.set_title(f"MILP Trajectory (solver={used_solver}, dt={DT}, T={T}, margin={MARGIN})")
-    plt.show()
+    # Figure (path on the board, small arrows = heading) and GIF (the unicycle drives along the path).
+    animate_board("unicycle_milp.gif", X[:, :2], START_REGION, GOAL_REGION, OBSTACLES, MARGIN,
+                  title=lambda frame: f"Unicycle  t = {frame*DT:.1f} s   heading = {math.degrees(X[frame, 2]):+.0f} deg",
+                  heading=X[:, 2])
+    plot_board_path("unicycle_milp.png", X[:, :2], START_REGION, GOAL_REGION, OBSTACLES, MARGIN,
+                    title=f"MILP Trajectory (solver={used_solver}, dt={DT}, T={T}, margin={MARGIN})", heading=X[:, 2])
 else:
     print("No valid trajectory found (solver status:", status, ")")
 
 # ---- Timing summary (build / solve / total) ----
-end_time = time.time()
-
-build_time_ms = (solve_start - start_time) * 1000
-solve_time_ms = (solve_end - solve_start) * 1000
-total_time_ms = (end_time - start_time) * 1000
-
-print(f"\n--- Timing Summary ---")
-print(f"Model build time: {build_time_ms:.3f} ms")
-print(f"Solving time:     {solve_time_ms:.3f} ms")
-print(f"Total runtime:    {total_time_ms:.3f} ms\n")
+print_timing(start_time, solve_start, solve_end)

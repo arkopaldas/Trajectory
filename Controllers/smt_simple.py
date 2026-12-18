@@ -5,19 +5,24 @@ Problem: find a trajectory of T steps that starts in START_REGION, ends in GOAL_
          from every obstacle and inside the workspace box, and (if OPTIMIZE) has the shortest path length.
 Solver:  Z3 (z3-solver). The dynamics are linear, so the encoding is exact (no approximation).
 
-Run:     python smt_simple.py      (shows a matplotlib figure and prints a timing summary)
+Run:     python smt_simple.py      (shows a matplotlib figure, saves a PNG and a GIF to Outputs/, prints an independent
+         constraint check and a timing summary)
 Related: Generators/simple.py is the same model wrapped in a function and run for many start points.
 """
 import math
 import time
+import numpy as np
 from z3 import *
-import matplotlib.pyplot as plt
 
 # Problem constants come from the local config.py (see the comments there).
 from config import (
     OPTIMIZE, MARGIN, TIME_BOUND, START_REGION, GOAL_REGION, OBSTACLES,
-    SMT_DT as DT, SMT_T as T, SMT_VMIN as VMIN, SMT_VMAX as VMAX
+    SIMPLE_DT as DT, SIMPLE_T as T,
+    SIMPLE_VMIN as VMIN, SIMPLE_VMAX as VMAX
 )
+# Shared helpers (plotting, GIF, timing) and the independent checker.
+from common import plot_board_path, animate_board, print_timing
+from checks import check_simple, print_report
 
 # Wall-clock start, used for the timing summary at the bottom of the script.
 start_time = time.time()
@@ -44,7 +49,7 @@ def get_val(model, var):
 
 # Encodes |expr| for the minimisation: creates a fresh real variable `var` with var >= expr, var >= -expr and
 # var >= 0. Minimising var then drives it to |expr|. The path length therefore is the sum of |dx| + |dy| per step
-# (Manhattan length), not the Euclidean length.
+# (Manhattan length), not the Euclidean length. (Same idea as common.add_abs, written for Z3 instead of PuLP.)
 def linearizer(opt, expr, prefix, t):
     var = Real(f"{prefix}_{t}")
     opt.add(var >= expr)
@@ -96,45 +101,26 @@ solve_start = time.time()
 result = opt.check()
 solve_end = time.time()
 
-# ---- Report: print the trajectory length and draw the environment and the path ----
+# ---- Report: print the trajectory length, check it independently, draw the environment and the path ----
 if result == sat:
     model = opt.model()
-    trajectory = [(get_val(model, x[t]), get_val(model, y[t])) for t in range(T+1)]
-    print(f"Trajectory found with length ≈ {get_val(model, total_path_length)}")
+    X = np.array([[get_val(model, x[t]), get_val(model, y[t])] for t in range(T+1)])
+    U = np.array([[get_val(model, vx[t]), get_val(model, vy[t])] for t in range(T)])
+    length = get_val(model, total_path_length)
+    print(f"Trajectory found with length ≈ {length}")
     print(f"Total steps (T) = {T}, total time = {T*DT}")
 
-    fig, ax = plt.subplots(figsize=(6,6))
+    # Independent check of the returned trajectory (replays the dynamics, re-checks every constraint).
+    print_report(check_simple(X, U, DT, START_REGION, GOAL_REGION, OBSTACLES, MARGIN, VMIN, VMAX,
+                              reported_cost=length if OPTIMIZE else None), "Simple: independent check")
 
-    # Obstacles: the light hatched box is the inflated (margin) zone, the darker box is the obstacle itself.
-    for (x1, y1, x2, y2) in OBSTACLES:
-        ax.add_patch(plt.Rectangle((x1-MARGIN, y1-MARGIN), (x2-x1)+2*MARGIN, (y2-y1)+2*MARGIN, color='red', alpha=0.3, hatch="///", label="inflated"))
-        ax.add_patch(plt.Rectangle((x1, y1), x2-x1, y2-y1, color='red', alpha=0.5))
-
-    # Start region (green) and goal region (blue).
-    sx1, sy1, sx2, sy2 = START_REGION
-    gx1, gy1, gx2, gy2 = GOAL_REGION
-    ax.add_patch(plt.Rectangle((sx1, sy1), sx2-sx1, sy2-sy1, color='green', alpha=0.5))
-    ax.add_patch(plt.Rectangle((gx1, gy1), gx2-gx1, gy2-gy1, color='blue', alpha=0.5))
-
-    # The planned path as black dots joined by a line.
-    xs, ys = zip(*trajectory)
-    ax.plot(xs, ys, marker='o', color='black', markersize=2, linewidth=1)
-    ax.set_xlim(0, GOAL_REGION[2])
-    ax.set_ylim(0, GOAL_REGION[3])
-    ax.set_title(f"Optimal Trajectory (dt={DT}, time_bound={TIME_BOUND}, steps={T}, margin={MARGIN})\n")
-    ax.set_aspect('equal')
-    plt.show()
+    # Figure (path on the board) and GIF (the point moves along the path).
+    animate_board("simple_smt.gif", X, START_REGION, GOAL_REGION, OBSTACLES, MARGIN,
+                  title=lambda frame: f"Simple  t = {frame*DT:.1f} s")
+    plot_board_path("simple_smt.png", X, START_REGION, GOAL_REGION, OBSTACLES, MARGIN,
+                    title=f"Optimal Trajectory (dt={DT}, time_bound={TIME_BOUND}, steps={T}, margin={MARGIN})\n")
 else:
     print("No valid trajectory found")
 
 # ---- Timing: build = creating the constraints, solve = Z3 check(), total = whole script ----
-end_time = time.time()
-
-build_time_ms = (solve_start - start_time) * 1000
-solve_time_ms = (solve_end - solve_start) * 1000
-total_time_ms = (end_time - start_time) * 1000
-
-print(f"\n--- Timing Summary ---")
-print(f"Model build time: {build_time_ms:.3f} ms")
-print(f"Solving time:     {solve_time_ms:.3f} ms")
-print(f"Total runtime:    {total_time_ms:.3f} ms\n")
+print_timing(start_time, solve_start, solve_end)
