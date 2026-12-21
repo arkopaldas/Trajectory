@@ -1,6 +1,6 @@
-"""Trains the simple and the unicycle network at the same time, each in its own process.
+"""Trains the networks of all four models (simple, unicycle, docking, cartpole) at the same time, each in its own process.
 
-Both train_simple.py and train_unicycle.py are started in parallel. To keep the terminal readable, each child process
+The four train_<model>.py scripts are started in parallel. To keep the terminal readable, each child process
 sends its progress bar and printed text to this parent process (via progress.py's ProgressHub), which draws one bar per
 training run. Prints SUCCESS / FAILED for each script at the end.
 
@@ -30,9 +30,9 @@ def run_script(script_name, slot, queue):
     finally:
         writer.flush()
 
-# Main process: start the display hub, launch one process per script, wait for both and report the exit status.
+# Main process: start the display hub, launch one process per script, wait for all of them and report the exit status.
 if __name__ == "__main__":
-    scripts = ["train_simple.py", "train_unicycle.py"]
+    scripts = ["train_simple.py", "train_unicycle.py", "train_docking.py", "train_cartpole.py"]
     queue = multiprocessing.Queue()
     hub = progress.ProgressHub(queue).start()
     processes = []

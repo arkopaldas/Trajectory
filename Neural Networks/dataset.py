@@ -1,9 +1,11 @@
 """Turns the generated trajectory CSVs into PyTorch training data.
 
 A trajectory is a list of states with the control that was applied at each step. The data is cut into WINDOWS:
-    X[i] = a start state (d,), Y[i] = the K controls applied from it (K, 2), N[i] = the K states that follow (K, d),
-with K = config.ROLLOUT_HORIZON (K = 1: plain single-step prediction). d = 2 for the simple model (x, y), d = 3 for
-the unicycle (x, y, theta). create_dataloaders then shuffles, splits into train / test and computes the z-score statistics.
+    X[i] = a start state (d,), Y[i] = the K controls applied from it (K, c), N[i] = the K states that follow (K, d),
+with K = the rollout horizon of the model (K = 1: plain single-step prediction). The state and control keys of every model
+come from the registry in systems.py: d = 2 for the simple model (x, y), 3 for the unicycle (x, y, theta), 4 for docking
+(x, y, vx, vy) and for the cart-pole (x, v, theta, omega); c = 2 controls, except 1 (the force F) for the cart-pole.
+create_dataloaders then shuffles, splits into train / test and computes the z-score statistics.
 """
 # Third-party imports.
 import torch
@@ -13,16 +15,17 @@ from torch.utils.data import Dataset, DataLoader
 
 # Local modules (this folder): settings and helper functions.
 import config
-from utils import parse, compute_normalization
+from systems import SYSTEMS, parse
+from utils import compute_normalization
 
 # Minimal torch Dataset that returns one window (X, Y, N) as float32 tensors.
 class TrajectoryDataset(Dataset):
     """
     One sample = a window of the trajectory:
       X[i]  start state                      (d,)
-      Y[i]  the K controls applied from it   (K, 2)
+      Y[i]  the K controls applied from it   (K, c)
       N[i]  the K states that follow         (K, d)
-    K = config.ROLLOUT_HORIZON (K = 1 is plain single-step prediction).
+    K = the rollout horizon of the model (K = 1 is plain single-step prediction).
     """
     def __init__(self, X, Y, N):
         self.X = torch.tensor(X, dtype=torch.float32)
@@ -38,10 +41,8 @@ class TrajectoryDataset(Dataset):
 # Cuts every trajectory of the dataframe into sliding windows of `horizon` steps. The control of the final state is stored
 # as None in the CSV and replaced by 0 (it is never used, because windows end before it). Returns numpy arrays (X, Y, N).
 def _build_windows(df, state_keys, control_keys, horizon):
-    if horizon is None:
-        horizon = config.ROLLOUT_HORIZON
     if horizon < 1:
-        raise ValueError("ROLLOUT_HORIZON must be >= 1")
+        raise ValueError("The rollout horizon must be >= 1")
     X, Y, N = [], [], []
     for _, row in df.iterrows():
         # The trajectory of this row: a list of dicts {t, x, y, ...}.
@@ -55,35 +56,24 @@ def _build_windows(df, state_keys, control_keys, horizon):
             Y.append(controls[i:i + horizon])
             N.append(states[i + 1:i + 1 + horizon])
     if not X:
-        raise ValueError(f"No trajectory has more than {horizon} step(s); lower config.ROLLOUT_HORIZON")
+        raise ValueError(f"No trajectory has more than {horizon} step(s); lower the rollout horizon in config.py")
     return np.array(X, dtype=np.float32), np.array(Y, dtype=np.float32), np.array(N, dtype=np.float32)
 
-# Windows for the simple model: state (x, y), control (vx, vy).
-def build_simple_dataset(df, horizon=None):
-    return _build_windows(df, ("x", "y"), ("vx", "vy"), horizon)
+# Windows of the model `name` ('simple', 'unicycle', 'docking' or 'cartpole'). The state and control keys and the default
+# horizon come from the registry in systems.py; `horizon` overrides the horizon.
+def build_dataset(df, name, horizon=None):
+    system = SYSTEMS[name]
+    return _build_windows(df, system["state_keys"], system["control_keys"], system["horizon"] if horizon is None else horizon)
 
-# Windows for the unicycle: state (x, y, theta), control (v, omega).
-def build_unicycle_dataset(df, horizon=None):
-    return _build_windows(df, ("x", "y", "theta"), ("v", "omega"), horizon)
-
-# Whole trajectories as arrays (x, y); trajectories shorter than config.ROLLOUT_STEPS are skipped. (Not used at the moment.)
-def build_simple_sequences(df):
+# Whole trajectories of the model `name` as arrays (T+1, d); trajectories shorter than config.ROLLOUT_STEPS are skipped.
+# (Not used at the moment.)
+def build_sequences(df, name):
     sequences = []
     for _, row in df.iterrows():
         traj = parse(row["DATA POINTS"])
         if len(traj) < config.ROLLOUT_STEPS:
             continue
-        sequences.append(np.array([[float(p["x"]), float(p["y"])] for p in traj], dtype=np.float32))
-    return sequences
-
-# Whole trajectories as arrays (x, y, theta); trajectories shorter than config.ROLLOUT_STEPS are skipped. (Not used at the moment.)
-def build_unicycle_sequences(df):
-    sequences = []
-    for _, row in df.iterrows():
-        traj = parse(row["DATA POINTS"])
-        if len(traj) < config.ROLLOUT_STEPS:
-            continue
-        sequences.append(np.array([[float(p["x"]), float(p["y"]), float(p["theta"])] for p in traj], dtype=np.float32))
+        sequences.append(np.array([[float(p[k]) for k in SYSTEMS[name]["state_keys"]] for p in traj], dtype=np.float32))
     return sequences
 
 def create_dataloaders(X, Y, N, batch_size=None):

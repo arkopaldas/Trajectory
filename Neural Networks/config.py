@@ -1,13 +1,29 @@
 """Settings for training and evaluating the neural-network controllers.
 
 The networks imitate the optimal controllers that were produced by the solvers: given the current state they predict the
-control (simple model: vx, vy; unicycle: v, omega). The physics (x' = x + v dt, ...) is applied to the prediction OUTSIDE
-the network, and the loss compares the resulting next state with the next state in the dataset.
-Everything is read from here by dataset.py, utils.py, train_*.py and predict_*.py. Change DATASET_SIZE to train on
-another dataset size (it selects the dataset folder, the output folder and the training preset at once).
+control. The physics (x' = x + v dt, ...) is applied to the prediction OUTSIDE the network, and the loss compares the
+resulting next state with the next state in the dataset (physics-informed behavioural cloning, PIBC).
+
+    model      state -> control                              files
+    simple     (x, y) -> (vx, vy)                            train_simple.py,   predict_simple.py
+    unicycle   (x, y, theta) -> (v, omega)                   train_unicycle.py, predict_unicycle.py
+    docking    (x, y, vx, vy) -> (ax, ay)                    train_docking.py,  predict_docking.py
+    cartpole   (x, v, theta, omega) -> F                     train_cartpole.py, predict_cartpole.py
+
+Everything is read from here by systems.py, dataset.py, utils.py, plots.py, pipeline.py and the train_*.py / predict_*.py
+scripts. Change DATASET_SIZE to train on another dataset size (it selects the dataset folder, the output folder and the
+training preset at once).
+
+How this file is organised
+    1. COMMON     what every model shares (data split, normalisation, optimiser, ONNX, GIF, evaluation, paths, presets)
+    2. PER MODEL  loss weights and rollout horizon of every model
 """
 import os
 import numpy as np
+
+# =====================================================================================================================
+# 1. COMMON
+# =====================================================================================================================
 
 # Maximum number of obstacles encoded by utils.encode_obstacles (currently NOT used by the pipeline: the networks see
 # only the state, not the obstacles).
@@ -24,11 +40,8 @@ ROLLOUT_STEPS = 3  # minimum trajectory length for the build_*_sequences helpers
 # Multiply degrees by this to get radians (not used by the other scripts at the moment).
 DEG2RAD = np.pi / 180
 
-# Training horizon: how many steps the network is unrolled through the kinematics during training/testing.
-#   1  -> single-step prediction (state_t -> state_t+1)
-#   K  -> multi-step: the net is fed its own predicted state K times and every step is compared with the data
-# Number of steps the network is unrolled during training / testing (see the explanation above).
-ROLLOUT_HORIZON = 1
+# Seed for torch and numpy (initial weights, data split, batch order). None = different every run, an integer = reproducible.
+SEED = None
 
 # Z-score normalisation of the network inputs (x, y, theta) and outputs (vx, vy / v, omega).
 # Statistics come from the training split only and are folded into the exported ONNX, so the
@@ -58,12 +71,40 @@ GIF_FIGSIZE = (6, 6)
 GIF_DPI = 80
 GIF_ARROW_LENGTH = 6.0       # arrow size in environment units
 GIF_ARROW_WIDTH = 3.5
+POLE_GIF_FIGSIZE = (10, 3.4)  # the cart-pole GIF is a wide strip (the track is 100 m long, the pole 20 m)
+
+# Closed-loop evaluation written by the predict_*.py scripts: the network drives from the start state of this many random
+# trajectories of the dataset (exact physics, one step per solver step) and the share of runs that reach the goal / stay
+# safe is printed.
+EVAL_ROLLOUTS = 100
 
 # ---- Paths (relative to this file) ----
 # NETWORK_PATH: where trained models (.onnx) and rollout GIFs are saved. DATASET_PATH: where the generated CSV files are read.
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 NETWORK_PATH = os.path.join(BASE_DIR, "..", "Networks", f"{DATASET_SIZE} Trained") + os.sep
 DATASET_PATH = os.path.join(BASE_DIR, "..", "Datasets", "Results", f"{DATASET_SIZE} Trajectories") + os.sep
+
+# =====================================================================================================================
+# 2. PER MODEL
+# =====================================================================================================================
+# Training horizon: how many steps the network is unrolled through the physics during training/testing.
+#   1  -> single-step prediction (state_t -> state_t+1)
+#   K  -> multi-step: the net is fed its own predicted state K times and every step is compared with the data
+# ROLLOUT_HORIZON is the horizon of the simple and the unicycle model (as before).
+# Docking and cart-pole are SECOND-ORDER systems: with forward Euler the position / angle update uses the CURRENT velocity,
+# so a control only changes the position one step later. With K = 1 the loss therefore sees nothing but the velocity update,
+# which is the thrust (or force) in disguise, i.e. plain behavioural cloning. A longer horizon makes the position and
+# angle errors that the control causes count, which is the point of the state-space loss. They get their own horizons.
+# The defaults (4 and 8) come from short trials on 100 trajectories (see README.md, 'Choosing the horizon'); on larger
+# datasets it is worth trying other values.
+ROLLOUT_HORIZON = 1
+DOCK_ROLLOUT_HORIZON = 4
+POLE_ROLLOUT_HORIZON = 8
+
+# Weight of every state axis in the loss (the loss is computed on z-score normalised errors, so 1.0 already balances the
+# axes). Simple and unicycle keep their behaviour: all axes 1.0, the heading of the unicycle LOSS_RATIO (see above).
+DOCK_LOSS_WEIGHTS = (1.0, 1.0, 1.0, 1.0)    # x, y, vx, vy
+POLE_LOSS_WEIGHTS = (1.0, 1.0, 1.0, 1.0)    # x, v, theta, omega
 
 # Hyper-parameters per dataset size (more data -> larger batches, higher learning rate, fewer epochs).
 # Only BATCH_SIZE, LR and EPOCHS are used by the training scripts. PATIENCE (early stopping) and SCHEDULER (learning-rate
