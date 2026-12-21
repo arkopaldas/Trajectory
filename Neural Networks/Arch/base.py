@@ -1,4 +1,4 @@
-"""Base class shared by all controller networks.
+"""Base class and layer helper shared by all controller networks.
 
 NormalizedNet wraps a plain Linear / ReLU stack with z-score normalisation of the input (state) and of the output
 (control). The statistics are stored as buffers (saved with the model, never trained), so forward() always takes RAW
@@ -9,6 +9,25 @@ statistics into the first and last Linear layer, which gives a plain network tha
 import copy
 import torch
 import torch.nn as nn
+
+
+def controller_mlp(input_dim, output_dim):
+    """The layout of EVERY controller network: fully connected, ReLU, hidden widths 256-512-256-128-64.
+    ReLU keeps the network piecewise linear, which is what the Marabou verifier requires. Only the sizes of the first
+    and the last layer depend on the model."""
+    return nn.Sequential(
+        nn.Linear(input_dim, 256),
+        nn.ReLU(),
+        nn.Linear(256, 512),
+        nn.ReLU(),
+        nn.Linear(512, 256),
+        nn.ReLU(),
+        nn.Linear(256, 128),
+        nn.ReLU(),
+        nn.Linear(128, 64),
+        nn.ReLU(),
+        nn.Linear(64, output_dim)
+    )
 
 
 class NormalizedNet(nn.Module):
