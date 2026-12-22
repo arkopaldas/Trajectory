@@ -1,10 +1,16 @@
 # Trajectory
 
 A research codebase for **trajectory planning with formal methods (SMT / MILP)**, **neural-network imitation learning** and
-**formal verification of the learned controllers**. Two robot motion models are studied:
+**formal verification of the learned controllers**. Four motion models are studied:
 
-- a **Simple** model: a point that is steered directly by its velocity (kinematic single integrator), and
-- a **Unicycle** model: a robot that drives forward with speed `v` and turns with angular velocity `ω`.
+- a **Simple** model: a point that is steered directly by its velocity (kinematic single integrator),
+- a **Unicycle** model: a robot that drives forward with speed `v` and turns with angular velocity `ω`,
+- a **Docking** model: a chaser spacecraft that approaches a target in orbit (2D Clohessy–Wiltshire relative motion), steered
+  by its thrust acceleration (second-order, linear), and
+- a **Cart-pole** model: an inverted pendulum on a cart that is carried along a track while the pole is kept upright
+  (second-order, nonlinear, unstable).
+
+The formal verification currently covers the Simple and Unicycle models only.
 
 The idea in one sentence: an optimiser (the *expert*) plans collision-free trajectories from many start points, a neural
 network learns to imitate that expert (`state → control`), and the learned network is then **verified** in closed loop with
@@ -17,15 +23,22 @@ Marabou and, if it is unsafe, **fine-tuned with counterexamples (CEGIS)**.
 ```text
 Codebase/                                 # repository root
 │
-├── Controllers/                          # Single-instance solvers (quick checks, formulation tuning)
-│   ├── config.py                         #   constants for the two solvers below
+├── Controllers/                          # Single-instance solvers (quick checks, formulation tuning; see its README)
+│   ├── config.py                         #   constants: common section, then one block per model
+│   ├── common.py                         #   solver wrapper, obstacle constraints, L1 helper, LQR gain, plots, GIFs
+│   ├── checks.py                         #   independent checker: replays the dynamics, re-checks every constraint and the cost
 │   ├── smt_simple.py                     #   Z3 (SMT) planner, Simple model
-│   └── milp_unicycle.py                  #   PuLP (MILP) planner, Unicycle model
+│   ├── milp_unicycle.py                  #   PuLP (MILP) planner, Unicycle model
+│   ├── milp_docking.py                   #   PuLP (MILP) planner, Docking model
+│   └── milp_cartpole.py                  #   PuLP planner, Cart-pole model (LP, or MILP with angle bins)
 │
-├── Generators/                           # Batch dataset generators (parallel, many start points)
-│   ├── config.py                         #   problem constants, number of instances, workers, file paths
+├── Generators/                           # Batch dataset generators (parallel, many start points; see its README)
+│   ├── config.py                         #   common section, one block per model, start-state ranges, file paths
+│   ├── common.py                         #   start-state sampling, solver wrapper, obstacle / L1 helpers, parallel run + CSV writing
 │   ├── simple.py                         #   writes "Simple Model Result.csv"
 │   ├── unicycle.py                       #   writes "Unicycle Model Result.csv"
+│   ├── docking.py                        #   writes "Docking Model Result.csv"
+│   ├── cartpole.py                       #   writes "Cartpole Model Result.csv"
 │   └── progress.py                       #   live progress bar used by the generators
 │
 ├── Datasets/                             # Data (see Datasets/README.md)
@@ -33,26 +46,31 @@ Codebase/                                 # repository root
 │   ├── Results/<N> Trajectories/         #   generated expert datasets (created by Generators, not stored in git)
 │   └── Counterexamples/<N> Trajectories/ #   unsafe trajectories found by the verifier
 │
-├── Neural Networks/                      # Imitation learning
-│   ├── config.py                         #   training settings and per-dataset-size presets
+├── Neural Networks/                      # Imitation learning (see its README)
+│   ├── config.py                         #   common settings, per-model loss weights / horizons, per-dataset-size presets
+│   ├── systems.py                        #   registry of the four models: keys, TRUE physics, loss weights, success criteria
 │   ├── dataset.py                        #   CSV -> training windows -> PyTorch data loaders
-│   ├── utils.py                          #   loss, physics, training / evaluation loops, ONNX export, plots, GIFs
+│   ├── utils.py                          #   loss, training / evaluation loops, ONNX export, closed-loop rollout
+│   ├── plots.py                          #   plots and GIFs
+│   ├── pipeline.py                       #   the shared training and prediction routines
 │   ├── progress.py                       #   live progress bar (same file as in Generators/)
-│   ├── train_simple.py                   #   trains SimpleNet and exports Simple.onnx
-│   ├── train_unicycle.py                 #   trains UnicycleNet and exports Unicycle.onnx
-│   ├── train_all.py                      #   runs both trainings in parallel
-│   ├── predict_simple.py                 #   closed-loop rollout of Simple.onnx vs. the expert trajectory
-│   ├── predict_unicycle.py               #   closed-loop rollout of Unicycle.onnx vs. the expert trajectory
+│   ├── train_<model>.py                  #   trains the network of a model and exports <Model>.onnx (simple, unicycle, docking, cartpole)
+│   ├── train_all.py                      #   runs the four trainings in parallel
+│   ├── predict_<model>.py                #   closed-loop rollout vs. the expert trajectory + closed-loop evaluation
 │   └── Arch/                             #   network architectures
-│       ├── base.py                       #     NormalizedNet: z-score normalisation + ONNX folding
+│       ├── base.py                       #     NormalizedNet (z-score normalisation + ONNX folding), controller_mlp (layer layout)
 │       ├── simple_net.py                 #     SimpleNet   (2 -> ... -> 2)
-│       └── unicycle_net.py               #     UnicycleNet (3 -> ... -> 2)
+│       ├── unicycle_net.py               #     UnicycleNet (3 -> ... -> 2)
+│       ├── docking_net.py                #     DockingNet  (4 -> ... -> 2)
+│       └── cartpole_net.py               #     CartpoleNet (4 -> ... -> 1)
 │
 ├── Networks/<N> Trained/                 # Trained networks (ONNX), one folder per dataset size
 │   ├── Simple.onnx   (+ Simple.onnx.data in the older folders)
-│   └── Unicycle.onnx
+│   ├── Unicycle.onnx
+│   ├── Docking.onnx
+│   └── Cartpole.onnx
 │
-├── Verification/                         # Formal verification (Marabou) and CEGIS fine-tuning (see its own README)
+├── Verification/                         # Formal verification (Marabou) and CEGIS fine-tuning (Simple and Unicycle only; see its own README)
 │   ├── config.py                         #   constraint switches, tolerances, start-cell grid, Marabou and CEGIS settings
 │   ├── constraints.py                    #   the safety constraints, defined once
 │   ├── utils.py                          #   environment from the CSV, ONNX reader, exact rollout, counterexample I/O
@@ -99,15 +117,47 @@ x' = x + v · cos(θ) · dt      y' = y + v · sin(θ) · dt      θ' = θ + ω 
 ```
 The network takes the state `(x, y, θ)` and predicts the control `(v, ω)`.
 
-> **Approximations in the expert.** `cos` and `sin` cannot be used in an MILP, so the unicycle expert (`Generators/unicycle.py`,
-> `Controllers/milp_unicycle.py`) cuts the heading into bins of width `DTHETA` (45°) and uses the cos / sin of the bin centre.
-> The generated trajectories are therefore only approximately consistent with the exact kinematics. The neural-network
-> training, the prediction scripts and the verifier all use the **exact** kinematics.
+### Docking model
+A chaser spacecraft approaches a target on a circular orbit. `(x, y)` is the chaser position in the rotating frame of the target
+(`x` radial, `y` along the orbit), `(ax, ay)` the thrust acceleration, `n = sqrt(μ/R³)` the orbit rate of the target
+(about 0.00113 rad/s at 400 km altitude). SI units, textbook constants (`μ = 3.986004418·10¹⁴ m³/s²`, Earth radius 6.371·10⁶ m):
 
-### Planning problem (all models)
+```
+x' = x + vx · dt                         y' = y + vy · dt
+vx' = vx + (3n²·x + 2n·vy + ax) · dt     vy' = vy + (−2n·vx + ay) · dt        |ax|, |ay| ≤ AMAX,  |vx|, |vy| ≤ VMAX
+```
+The chaser must end in the goal region with a small speed (*soft docking*, `|vx|, |vy| ≤ VDOCK`, held for the last `HOLD` states) and
+keep `MARGIN` away from the obstacles (keep-out zones). The objective is the fuel (L1 norm of the thrust, i.e. the total Δv) plus a
+small L1 distance to the goal centre. The network takes `(x, y, vx, vy)` and predicts `(ax, ay)`. The equations are linear, so the
+expert encoding is **exact**.
+
+### Cart-pole model (inverted pendulum on a cart, *balance while transporting*)
+A cart (mass `M`) moves along a track `x ∈ [0, 100]` m; a pole of length `l` with tip mass `m` is hinged on it, `θ` is the pole angle
+from upright and `F` the force on the cart. SI units:
+
+```
+x' = x + v · dt                                θ' = θ + ω · dt
+v' = v + dt · (F + m·sin θ·(l·ω² − g·cos θ)) / (M + m·sin² θ)
+ω' = ω + dt · (−F·cos θ − m·l·ω²·sin θ·cos θ + (M+m)·g·sin θ) / (l·(M + m·sin² θ))
+```
+The cart starts in the start range with the pole tilted (`TH0`) and possibly already moving (`V0`), must be carried to the goal range
+and end at rest with the pole upright, and the pole must never lean beyond `THMAX`. The upright position is unstable, so the controller
+has to catch the pole first. The network takes `(x, v, θ, ω)` and predicts `F`. There are no obstacles; starts at the very left of the track
+with the pole leaning left and little speed are infeasible by physics (the cart cannot first move left) and are stored as `Infeasible` rows.
+
+> **Approximations in the experts.** `cos` and `sin` cannot be used in an MILP, so the unicycle expert (`Generators/unicycle.py`,
+> `Controllers/milp_unicycle.py`) cuts the heading into bins of width `DTHETA` (45°) and uses the cos / sin of the bin centre.
+> The cart-pole expert linearises the pendulum around the centre of the angle bin `θ` lies in (one bin = the small-angle model,
+> a pure LP; `POLE_THETA_BINS > 1` gives a MILP) and, because the upright is unstable, optimises over a pre-stabilised force
+> `F = v_c − K·s` (a change of variables, same optimum). The generated trajectories are therefore only approximately consistent with
+> the exact dynamics (the Simple and Docking experts are exact). The neural-network training, the prediction scripts and the
+> verifier all use the **exact** dynamics.
+
+### Planning problem (Simple, Unicycle, Docking)
 A 100 × 100 workspace. The robot starts anywhere in the start region `(0, 0, 10, 10)`, must end in the goal region
 `(90, 90, 100, 100)` and must stay at least `MARGIN` away from eight rectangular obstacles. Regions are always written
-`(x_min, y_min, x_max, y_max)`. The path length that is minimised is the *Manhattan* length `Σ(|Δx| + |Δy|)`.
+`(x_min, y_min, x_max, y_max)`. The path length that is minimised is the *Manhattan* length `Σ(|Δx| + |Δy|)` (Docking: fuel plus a small
+distance term, see above). The cart-pole uses the x-ranges of the same two regions as its track layout.
 
 ---
 
@@ -129,8 +179,9 @@ Generators ──► Datasets/Results/<N> Trajectories/*.csv ──► Neural Ne
 1. **Controllers** – standalone single-run solvers for quick verification and tuning of the expert formulation.
 2. **Experiments** – extended single-run variants (half-space obstacles, fixed start point, SMT unicycle, reinforcement learning).
 3. **Generators** – parallelised batch solvers that write thousands of trajectories to CSV (one row per start point).
-4. **Neural Networks** – physics-informed behavioural cloning: the network predicts the control, the known dynamics turn it into
-   the next state, and the loss compares that state with the next state of the expert trajectory.
+4. **Neural Networks** – physics-informed behavioural cloning: the network predicts the control, the **true** dynamics turn it into
+   the next state, and the loss compares that state with the next state of the expert trajectory (for the second-order Docking and
+   Cart-pole models over a rollout horizon of several steps).
 5. **Verification** – closed-loop formal verification of the trained network with Marabou, and CEGIS fine-tuning if it is unsafe.
 
 ---
@@ -141,7 +192,7 @@ Python 3.11 is recommended (the verification module was developed with it).
 
 ```bash
 # expert solvers, data and training
-pip install z3-solver pulp highspy numpy pandas matplotlib tqdm torch onnx onnxruntime pillow
+pip install z3-solver "pulp<4" highspy numpy pandas matplotlib tqdm torch onnx onnxruntime pillow
 # optional: colours of the progress bar in older Windows consoles
 pip install colorama
 # verification / CEGIS only
@@ -151,7 +202,8 @@ pip install maraboupy
 | Package               | Purpose                                                                       |
 | --------------------- | ----------------------------------------------------------------------------- |
 | `z3-solver`           | SMT solver (Z3) for the Simple-model planner and the SMT unicycle experiment  |
-| `pulp`, `highspy`     | MILP modelling; HiGHS is tried first, CBC (bundled with PuLP) is the fallback |
+| `pulp<4`, `highspy`   | MILP modelling (PuLP 4.x changed the `LpVariable` API and breaks the scripts); HiGHS is tried first, CBC (bundled with PuLP) is the fallback |
+| `scipy` (optional)    | Riccati solver for the cart-pole pre-stabilisation gain (a plain iteration is used without it) |
 | `torch`               | Training and fine-tuning of the neural networks                               |
 | `onnx`, `onnxruntime` | Export, reading and executing the trained networks                            |
 | `numpy`, `pandas`     | Arrays and CSV I/O                                                            |
@@ -168,25 +220,36 @@ pip install maraboupy
 cd Controllers
 python smt_simple.py
 python milp_unicycle.py
+python milp_docking.py
+python milp_cartpole.py
 ```
-Each script solves one problem, shows a plot and prints a timing summary. Settings are in `Controllers/config.py`.
+Each script solves one problem, prints the result and an independent check (`checks.py` replays the dynamics and re-verifies every
+constraint and the cost), shows a plot, saves a PNG and a GIF to `Controllers/Outputs/` and prints a timing summary. Settings are in
+`Controllers/config.py`; see `Controllers/README.md`.
 
 ### 2. Generate a dataset
 ```bash
 cd Generators
 python simple.py
 python unicycle.py
+python docking.py
+python cartpole.py
 ```
 The number of start points is `MAX_INSTANCES` in `Generators/config.py` (it also names the output folder).
 Results are written to `Datasets/Results/<MAX_INSTANCES> Trajectories/<Model> Model Result.csv`.
-`NUM_WORKERS` (default: all CPU cores) controls the parallelism; lower it on a weak machine.
+`NUM_WORKERS` (default: all CPU cores) controls the parallelism; lower it on a weak machine. `SOLVER_TIME_LIMIT` (60 s) bounds one
+instance of the PuLP based models; a trajectory found when the limit is hit is stored with `STATUS = Feasible`. Measured time per
+instance on one core: Simple 0.05 s, Unicycle 0.5 s, Docking 1.6 s, Cart-pole 0.07 s; a result file takes about 7 KB per docking row
+and 12 KB per cart-pole row.
 
 ### 3. Train a neural network
 ```bash
 cd "Neural Networks"
 python train_simple.py
 python train_unicycle.py
-python train_all.py          # both at once, in parallel
+python train_docking.py
+python train_cartpole.py
+python train_all.py          # all four at once, in parallel
 ```
 Set `DATASET_SIZE` in `Neural Networks/config.py` to the size of the dataset you generated. It selects the dataset folder,
 the output folder (`Networks/<N> Trained/`) and the hyper-parameter preset:
@@ -199,6 +262,9 @@ the output folder (`Networks/<N> Trained/`) and the hyper-parameter preset:
 | 10000        | 256   | 1e-3          | 100    |
 | 100000       | 512   | 2e-3          | 60     |
 
+The rollout horizon (how many steps the network is unrolled through the physics during training) is 1 for Simple and Unicycle, and
+`DOCK_ROLLOUT_HORIZON = 4` / `POLE_ROLLOUT_HORIZON = 8` for the second-order models (see `Neural Networks/README.md`, *Choosing the horizon*).
+
 (`BATCH_SIZE`, `LR` and `EPOCHS` of `TRAINING_PRESETS` are used. The `PATIENCE` and `SCHEDULER` entries are listed in the
 config but are not implemented by the training loop, which uses plain Adam.)
 
@@ -207,9 +273,13 @@ config but are not implemented by the training loop, which uses plain Adam.)
 cd "Neural Networks"
 python predict_simple.py
 python predict_unicycle.py
+python predict_docking.py
+python predict_cartpole.py
 ```
-A random trajectory is taken from the dataset; the network drives the robot in closed loop from the same start state. The
-predicted path is compared with the expert path (plots) and an animation `<Model>_rollout.gif` is saved next to the model.
+A random trajectory is taken from the dataset; the network drives the system in closed loop from the same start state. The
+predicted motion is compared with the expert's (plots) and an animation `<Model>_rollout.gif` is saved next to the model. Before the
+plots, a closed-loop evaluation prints the share of `EVAL_ROLLOUTS` random dataset trajectories that the network completes
+(goal reached, no collision, soft docking, pole kept upright and on the track, ...).
 
 ### 5. Verify a network and fine-tune it
 ```bash
@@ -269,6 +339,25 @@ Same as above, plus:
 | `STATUS`          | PuLP status (`Optimal`, `Infeasible`, ...) instead of `SAT` / `UNSAT`              |
 | `DATA POINTS`     | Per-step data `[{t, x, y, v, omega, theta}, ...]`                                  |
 
+### Docking model
+Same idea (see `Datasets/Schemas/README.md` for every column), with SI units and these differences:
+
+| Column                    | Description                                                                              |
+| ------------------------- | ---------------------------------------------------------------------------------------- |
+| `ORBIT RATE`              | Orbit rate `n` of the target in rad/s                                                    |
+| `AMIN` / `AMAX`           | Thrust bounds per axis (m/s²)                                                            |
+| `VMIN` / `VMAX`, `VDOCK`  | Relative-speed bounds per axis and the soft-docking speed limit (m/s)                    |
+| `V0MIN` / `V0MAX`, `HOLD`, `W_DIST` | Range of the initial velocity, number of final states that must satisfy the docking condition, weight of the distance term |
+| `FUEL` / `COST`           | Total Δv (m/s) and the optimised objective (fuel + `W_DIST` · distance)                  |
+| `STATUS`, `SOLVER`        | `Optimal`, `Feasible` (time limit), `Infeasible`, `Not Solved`; `HiGHS` or `CBC`         |
+| `DATA POINTS`             | `[{t, x, y, vx, vy, ax, ay}, ...]`                                                       |
+
+### Cart-pole model
+No `MARGIN` / `OBSTACLES`; `START` / `GOAL` are x-ranges `(x_min, x_max)`. Additional columns: `CART MASS`, `POLE MASS`, `POLE LENGTH`,
+`GRAVITY`, `FMIN` / `FMAX` (force), `VMIN` / `VMAX` (cart speed), `WMIN` / `WMAX` (pole rate), `THMIN` / `THMAX` (pole angle),
+`THETA BINS`, the start-state ranges `V0MIN` ... `W0MAX`, the terminal limits `TERM V` / `TERM TH` / `TERM W`, `HOLD`, the objective weights
+`W_EFFORT` / `W_DIST` / `W_TILT`, `COST`; `DATA POINTS` = `[{t, x, v, theta, omega, F}, ...]`.
+
 ---
 
 ## Notes
@@ -286,10 +375,19 @@ Same as above, plus:
 - Paths are built with `os.path`, so the code runs on Windows, Linux and macOS.
 - The constants of the planning problem exist in three places that are **not linked**: `Controllers/config.py`,
   `Generators/config.py` and `Experiments/config.py`. The verifier reads none of them; it reads the problem from the
-  first row of the dataset CSV, so it always checks what the network was trained for.
+  first row of the dataset CSV, so it always checks what the network was trained for. `Controllers/config.py` and
+  `Generators/config.py` use the same names and values for everything they share (only `SOLVER_TIME_LIMIT` differs: 600 s for one
+  interactive run, 60 s per instance in a batch).
 
 ### Known limitations
-- The unicycle expert data uses the binned (approximate) `cos` / `sin`; see *Models*.
+- The unicycle expert data uses the binned (approximate) `cos` / `sin`, and the cart-pole expert data the linearised pendulum; see *Models*.
+- The experts enforce the obstacle margin at the **sampled states** only. With long steps a straight segment between two states can
+  clip an obstacle corner (about 0.5 units for a Unicycle plan; none for the Simple, Docking and Cart-pole plans checked).
+  `Controllers/checks.py` reports this.
+- The formal verification (`Verification/`) is not yet available for the Docking and Cart-pole models.
+- The Unicycle dataset in the repository records `MARGIN = 2`, while `Generators/config.py` says 2.5; regenerate the dataset for a consistent setting.
+- Cart-pole: the expert force is bang-off-bang (the usual result of an L1 effort cost) and a network trained on few trajectories learns a
+  smoothed version, so it can arrive late and still moving; see `Neural Networks/README.md`.
 - `Experiments/smt_unicycle.py`: the helper `angle_based_expr` is given `x[t]` as base for both the `x` and the `y` update, so the
   `y` constraint reads `y[t+1] == x[t] + v·sin(θ)·dt`. Check this before relying on that experiment.
 - `Experiments/milp_simple.py`: for circles and polygons the half-space normals are not normalised, so `MARGIN` is not an exact
