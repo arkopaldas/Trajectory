@@ -46,7 +46,8 @@ DOCK_TIME_BOUND = 240.0
 POLE_TIME_BOUND = 24.0
 DEG2RAD = math.pi / 180.0
 # Number of start points (= trajectories = CSV rows) to generate. Also names the output folder '<N> Trajectories'.
-MAX_INSTANCES = 100000
+# MAX_INSTANCES = 100000
+MAX_INSTANCES = int(os.getenv("MAX_INSTANCES", "1000"))
 # Minimum distance between two generated start points (see generate_points). Shrinks as the dataset grows so that
 # the points still fit into the 10 x 10 start region.
 EPSILON = 10 / MAX_INSTANCES

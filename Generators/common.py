@@ -203,12 +203,11 @@ def run_generation(solve_instance, points, input_file, output_file, num_workers)
     columns = list(schema.columns)
 
     inputs = list(enumerate(points))
-    print(f"\nUsing {num_workers} workers\n")
     results = []
     with Pool(processes=num_workers) as pool:
-        for result in progress(pool.imap_unordered(solve_instance, inputs, chunksize=1), total=len(inputs), desc="Solving Instances"):
+        for result in progress(pool.imap_unordered(solve_instance, inputs, chunksize=1), total=len(inputs), desc=f"Solving Instances using {num_workers} workers"):
             results.append(result)
-    print(f"\nAll instances are solved\n")
+    print(f"\nAll instances are solved !")
 
     results.sort(key=lambda item: item[0])
     rows = [row for _, row in results]
@@ -223,4 +222,4 @@ def run_generation(solve_instance, points, input_file, output_file, num_workers)
     df = pd.DataFrame(rows, columns=columns)
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
     df.to_csv(output_file, index=False)
-    print(f"\nAll results are saved to successfully ^_^ !")
+    print(f"\nAll results are saved to successfully ^_^ !\n")
