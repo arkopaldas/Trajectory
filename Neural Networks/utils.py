@@ -2,7 +2,8 @@
 export and the closed-loop rollout with the exported network. (Plots and GIFs are in plots.py, the models themselves in
 systems.py.)
 
-Key idea: the network only predicts the CONTROL. The next state is computed from the control with the TRUE physics of the
+Two losses, chosen by config.LOSS_TYPE: pibc_loss (default) and bc_loss (ablation).
+Key idea of PIBC: the network only predicts the CONTROL. The next state is computed from the control with the TRUE physics of the
 model (systems.py), so the loss is measured in state space, as in the solver data. With a rollout horizon > 1 the network
 is fed its own predicted states (rollout_states), which trains it to stay accurate over several steps. The same physics is
 used when the trained network drives in closed loop (rollout_closed_loop), so nothing approximate enters the loss or the
@@ -18,8 +19,7 @@ import config
 from progress import progress
 from systems import SYSTEMS, parse, wrap_angle   # parse and wrap_angle are re-exported: other scripts import them from here
 
-# Avoids 'too many open files' errors when the DataLoader uses several worker processes.
-torch.multiprocessing.set_sharing_strategy('file_system')
+torch.set_num_threads(config.TORCH_THREADS)
 
 # Sets the random seeds of torch and numpy when config.SEED is given (reproducible weights, split and batch order).
 def set_seed():
@@ -99,11 +99,28 @@ def state_error(pred, true, model_type):
     return err
 
 def normalized_loss(err, state_std, model_type):
-    """Mean squared z-score error per axis (error / state std), every axis weighted as the registry of the model says
-    (all 1.0, except the unicycle heading which is weighted by config.LOSS_RATIO)."""
+    """Mean squared z-score error per axis (error / state std), every axis weighted by config.PIBC_LOSS_WEIGHTS."""
     per_axis = torch.mean((err / state_std) ** 2, dim=(0, 1))
     weights = torch.tensor(SYSTEMS[model_type]["loss_weights"], dtype=per_axis.dtype, device=per_axis.device)
     return torch.sum(per_axis * weights) / torch.sum(weights)
+
+# ---- The two training losses. Both take the network and one batch of windows (xb = start states (B, d), yb = controls (B, K, c),
+# nb = following states (B, K, d)) and return a scalar. Neither of them knows the obstacles, the start, the goal or the bounds.
+def pibc_loss(model, xb, yb, nb, model_type, params):
+    """Physics-informed behavioural cloning: predicted control -> TRUE dynamics -> next state, compared with the next state of the
+    dataset. The network is unrolled over the K steps of the window from its own predicted states. yb is not used."""
+    pred = rollout_states(model, xb, model_type, params, nb.shape[1])
+    return normalized_loss(state_error(pred, nb, model_type), model.in_std, model_type)
+
+def bc_loss(model, xb, yb, nb, model_type, params):
+    """Plain behavioural cloning: the control predicted at every dataset state of the window is compared with the control stored in
+    the dataset (z-score normalised, weighted by config.BC_LOSS_WEIGHTS). The dynamics are not used (params is ignored)."""
+    states = torch.cat([xb.unsqueeze(1), nb[:, :-1]], dim=1)
+    err = (model(states) - yb) / model.out_std
+    weights = torch.tensor(config.BC_LOSS_WEIGHTS[model_type], dtype=err.dtype, device=err.device)
+    return torch.sum(torch.mean(err ** 2, dim=(0, 1)) * weights) / torch.sum(weights)
+
+LOSSES = {"pibc": pibc_loss, "bc": bc_loss}
 
 # Scales used only for REPORTING errors as a percentage. N (n, K, d) are the following states of the dataset.
 #   pos: the size of the workspace the data covers (diagonal of the bounding box of the position axes; for the
@@ -118,58 +135,44 @@ def data_scales(N, model_type):
     return {"pos": pos, "axes": axes}
 
 # --------------------------------------------------------------------------- training / evaluation
-# Trains with Adam on the state-space loss. Per epoch it shows the z-score loss and the position RMSE as a percentage of
-# `scale` (the workspace diagonal). lr / epochs default to config.LR / config.EPOCHS. disp='bar' uses the live progress bar,
-# disp='print' prints one line per epoch. NOTE: no validation, early stopping or learning-rate schedule is applied.
-def train_model(model, train_loader, model_type, params, scale, lr=None, epochs=None, disp="bar"):
-    if lr is None:
-        lr = config.LR
-    if epochs is None:
-        epochs = config.EPOCHS
+# Trains with Adam for `updates` gradient updates and the loss `loss_type` ("pibc" or "bc"). The learning rate follows a one-cycle
+# schedule: warm-up to `lr` during the first 10% of the updates, then decay to zero. disp='bar' uses the live progress bar,
+# disp='print' prints ten lines. Everything except the loss function is identical for both losses.
+def train_model(model, train_loader, model_type, params, lr, updates, clip=1.0, loss_type=None, disp="bar"):
     if disp not in ("bar", "print"):
         raise ValueError("disp must be 'bar' or 'print'")
-    pos_axes = list(SYSTEMS[model_type]["pos_axes"])
+    loss_type = config.LOSS_TYPE if loss_type is None else loss_type
+    loss_function = LOSSES[loss_type]
 
-    # Plain Adam, no weight decay and no learning-rate schedule.
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    batches = len(train_loader)
-    # One progress bar for the whole training (units = batches); it is replaced by plain prints when disp='print'.
-    bar = progress(total=epochs * batches, desc="Training", unit="batch") if disp == "bar" else None
-
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=lr, total_steps=updates, pct_start=0.1)
+    bar = progress(total=updates, desc=f"Training ({loss_type.upper()})", unit="update") if disp == "bar" else None
+    report = max(1, updates // 10)
+    model.train()
+    running, done = 0.0, 0
     try:
-        for epoch in range(epochs):
-            # Training mode (enables training-time behaviour of layers; this network has none, but it keeps the code correct if some are added).
-            model.train()
-            total_loss, total_pos = 0.0, 0.0
-            if bar is not None:
-                bar.set_description(f"Training epoch {epoch + 1}/{epochs}", refresh=False)
-            # xb = start states, yb = controls from the data (not needed: the loss compares STATES), nb = true following states.
-            # The prediction is unrolled through the physics and compared with the data; gradients are clipped before the Adam step.
+        while done < updates:
             for xb, yb, nb in train_loader:
-                pred = rollout_states(model, xb, model_type, params, nb.shape[1])
-                err = state_error(pred, nb, model_type)
-                # The state error is divided by the state standard deviation (model.in_std), so all axes are on comparable scales.
-                loss = normalized_loss(err, model.in_std, model_type)
-
+                loss = loss_function(model, xb, yb, nb, model_type, params)
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"The loss became {loss.item()} at update {done + 1}: training is unstable. Lower LR or CLIP in config.MODEL_PRESETS.")
                 optimizer.zero_grad()
                 loss.backward()
-                # Gradient clipping, then the optimiser step.
-                torch.nn.utils.clip_grad_norm_(model.parameters(), config.GRADIENT_CLIP)
+                # Gradient clipping, then the optimiser and the learning-rate step.
+                torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
                 optimizer.step()
-
-                total_loss += loss.item()
-                # Bookkeeping for the progress display: mean squared position error of this batch.
-                total_pos += torch.mean(torch.sum(err[..., pos_axes] ** 2, dim=-1)).item()
+                scheduler.step()
+                done += 1
+                # Exponential average of the loss, for display only.
+                running = loss.item() if done == 1 else 0.99 * running + 0.01 * loss.item()
                 if bar is not None:
                     bar.update(1)
-
-            avg_loss = total_loss / batches
-            # Position RMSE of the epoch as a fraction of `scale` (the workspace diagonal).
-            norm_rmse = np.sqrt(total_pos / batches) / scale
-            if bar is not None:
-                bar.set_postfix({"Loss(z)": f"{avg_loss:.4f}", "Pos RMSE": f"{norm_rmse*100:.2f}%"}, refresh=False)
-            else:
-                print(f"Epoch {epoch+1}/{epochs} -> Loss(z) = {avg_loss:.4f} | Normalized position RMSE = {norm_rmse:.4f} ({norm_rmse*100:.2f}%)")
+                    if done % 20 == 0:
+                        bar.set_postfix({"Loss(z)": f"{running:.5f}"}, refresh=False)
+                elif done % report == 0:
+                    print(f"Update {done}/{updates} -> Loss(z) = {running:.5f}")
+                if done == updates:
+                    break
     finally:
         if bar is not None:
             bar.close()
@@ -203,7 +206,7 @@ def evaluate_model(model, test_loader, model_type, params, scales):
     pos_rmse = np.sqrt(np.mean(np.sum(err[..., pos_axes] ** 2, axis=-1)))
     avg_loss = total_loss / len(test_loader)
 
-    print(f"\nTest Loss (z-score space) = {avg_loss:.4f}")
+    print(f"\nTest state error (z-score space, the PIBC loss) = {avg_loss:.4f}")
     print(f"Test Normalized RMSE = {pos_rmse/scales['pos']:.4f} ({pos_rmse/scales['pos']*100:.2f}%)")
     for i, label in enumerate(system["axis_labels"]):
         print(f"{label}: {per_axis_rmse[i]/scales['axes'][i]:.4f} ({per_axis_rmse[i]/scales['axes'][i]*100:.2f}%)")

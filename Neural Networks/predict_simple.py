@@ -2,7 +2,7 @@
 
 Loads Simple.onnx, picks a random solved row of the dataset, starts from that trajectory's start state and lets the network
 drive closed-loop with the exact physics, then compares with the solver's trajectory: saves a rollout GIF
-('Simple_rollout.gif' next to the model) and shows the path and velocity-field plots. Before that it prints how many of
+('Rollouts/<DATASET_SIZE> rollout/<PIBC or BC>/Simple_rollout.gif') and shows the path and velocity-field plots. Before that it prints how many of
 config.EVAL_ROLLOUTS random trajectories the network completes (goal reached, safe, ...).
 
 Run:  python predict_simple.py   (from inside the Neural Networks folder)

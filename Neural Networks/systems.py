@@ -105,18 +105,33 @@ def _inside(points, box):
     return (points[:, 0] >= x1) & (points[:, 0] <= x2) & (points[:, 1] >= y1) & (points[:, 1] <= y2)
 
 
-# 2D board models: reaches the goal region, never enters an obstacle (the true rectangle, without the safety margin).
-def _planar_outcome(row, states):
-    goal = parse(row["GOAL"])
-    hit = any(_inside(states[:, :2], o).any() for o in parse(row["OBSTACLES"]))
-    return {"reaches the goal region": bool(_inside(states[-1:, :2], goal)[0]), "never enters an obstacle": not hit}
+# The board: from the lower-left corner of the start region to the upper-right corner of the goal region, as in the solvers.
+def _on_board(row, points):
+    start, goal = parse(row["START"]), parse(row["GOAL"])
+    return bool(_inside(points, (start[0], start[1], goal[2], goal[3])).all())
 
 
+def _hits(row, points):
+    return any(_inside(points, o).any() for o in parse(row["OBSTACLES"]))
+
+
+# Simple / unicycle: the point has to come to the goal region and STAY there: from the step at which it enters until the last step it is
+# inside. Driving through the goal is a failure. Over the whole run it must not enter an obstacle (the true rectangle, without the
+# safety margin) and must not leave the board.
+def _reach_and_stay_outcome(row, states):
+    inside = _inside(states[:, :2], parse(row["GOAL"]))
+    stays = bool(inside.any() and inside[int(np.argmax(inside)):].all())
+    return {"reaches the goal region and stays": stays, "never enters an obstacle": not _hits(row, states[:, :2]),
+            "stays on the board": _on_board(row, states[:, :2])}
+
+
+# Docking: the chaser has to be INSIDE the goal region at the end (it stops and stays there), and
+# the final speed of each axis is within VDOCK (soft docking, the same condition the expert had to satisfy).
 def _docking_outcome(row, states):
-    result = _planar_outcome(row, states)
-    # Soft docking: the final speed of each axis is within VDOCK (the same condition the expert had to satisfy).
-    result["docks softly (speed within VDOCK)"] = bool(np.all(np.abs(states[-1, 2:4]) <= float(row["VDOCK"]) + 1e-9))
-    return result
+    points = states[:, :2]
+    return {"reaches the goal region": bool(_inside(points[-1:], parse(row["GOAL"]))[0]),
+            "never enters an obstacle": not _hits(row, points), "stays on the board": _on_board(row, points),
+            "docks softly (speed within VDOCK)": bool(np.all(np.abs(states[-1, 2:4]) <= float(row["VDOCK"]) + 1e-9))}
 
 
 def _cartpole_outcome(row, states):
@@ -142,36 +157,36 @@ def _cartpole_outcome(row, states):
 SYSTEMS = {
     "simple": dict(
         title="Simple", kind="planar",
-        csv="Simple Model Result.csv", onnx="Simple.onnx", gif="Simple_rollout.gif",
+        csv="Simple Model Result.csv", recovery_csv="Simple Model Recovery.csv", onnx="Simple.onnx", gif="Simple_rollout.gif",
         state_keys=("x", "y"), control_keys=("vx", "vy"),
         statuses=("SAT",), cost_col="LENGTH",
         pos_axes=(0, 1), angle_axes=(),
         axis_labels=("X Spatial Axis Deviation", "Y Spatial Axis Deviation"),
-        loss_weights=(1.0, 1.0), horizon=config.ROLLOUT_HORIZON,
-        params=_params_dt, step=_simple_step, outcome=_planar_outcome,
+        loss_weights=config.PIBC_LOSS_WEIGHTS["simple"], horizon=config.MODEL_PRESETS["simple"]["HORIZON"],
+        params=_params_dt, step=_simple_step, outcome=_reach_and_stay_outcome,
         control_xy=lambda s, u: u, field_title="Vector Resolution Velocity Field",
     ),
     "unicycle": dict(
         title="Unicycle", kind="planar",
-        csv="Unicycle Model Result.csv", onnx="Unicycle.onnx", gif="Unicycle_rollout.gif",
+        csv="Unicycle Model Result.csv", recovery_csv="Unicycle Model Recovery.csv", onnx="Unicycle.onnx", gif="Unicycle_rollout.gif",
         state_keys=("x", "y", "theta"), control_keys=("v", "omega"),
         statuses=("Optimal", "Feasible"), cost_col="LENGTH",
         pos_axes=(0, 1), angle_axes=(2,),
         axis_labels=("X Spatial Axis Deviation", "Y Spatial Axis Deviation", "θ Orientation Deviation"),
-        loss_weights=(1.0, 1.0, config.LOSS_RATIO), horizon=config.ROLLOUT_HORIZON,
-        params=_params_dt, step=_unicycle_step, outcome=_planar_outcome,
+        loss_weights=config.PIBC_LOSS_WEIGHTS["unicycle"], horizon=config.MODEL_PRESETS["unicycle"]["HORIZON"],
+        params=_params_dt, step=_unicycle_step, outcome=_reach_and_stay_outcome,
         # the forward speed v is drawn as an arrow along the heading theta
         control_xy=lambda s, u: np.stack([u[:, 0] * np.cos(s[:, 2]), u[:, 0] * np.sin(s[:, 2])], axis=1),
         field_title="Vector Resolution Velocity Field",
     ),
     "docking": dict(
         title="Docking", kind="planar",
-        csv="Docking Model Result.csv", onnx="Docking.onnx", gif="Docking_rollout.gif",
+        csv="Docking Model Result.csv", recovery_csv="Docking Model Recovery.csv", onnx="Docking.onnx", gif="Docking_rollout.gif",
         state_keys=("x", "y", "vx", "vy"), control_keys=("ax", "ay"),
         statuses=("Optimal", "Feasible"), cost_col="COST",
         pos_axes=(0, 1), angle_axes=(),
         axis_labels=("X Radial Deviation", "Y Along-track Deviation", "Vx Velocity Deviation", "Vy Velocity Deviation"),
-        loss_weights=config.DOCK_LOSS_WEIGHTS, horizon=config.DOCK_ROLLOUT_HORIZON,
+        loss_weights=config.PIBC_LOSS_WEIGHTS["docking"], horizon=config.MODEL_PRESETS["docking"]["HORIZON"],
         params=_params_docking, step=_docking_step, outcome=_docking_outcome,
         control_xy=lambda s, u: u, field_title="Thrust Acceleration Field",
     ),
@@ -182,7 +197,7 @@ SYSTEMS = {
         statuses=("Optimal", "Feasible"), cost_col="COST",
         pos_axes=(0,), angle_axes=(),
         axis_labels=("X Track Position Deviation", "V Cart Speed Deviation", "θ Pole Angle Deviation", "ω Pole Rate Deviation"),
-        loss_weights=config.POLE_LOSS_WEIGHTS, horizon=config.POLE_ROLLOUT_HORIZON,
+        loss_weights=config.PIBC_LOSS_WEIGHTS["cartpole"], horizon=config.MODEL_PRESETS["cartpole"]["HORIZON"],
         params=_params_cartpole, step=_cartpole_step, outcome=_cartpole_outcome,
         control_xy=None, field_title=None,
     ),
