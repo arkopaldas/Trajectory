@@ -133,14 +133,39 @@ def solve_problem(prob, time_limit=None):
     raise RuntimeError(f"No MILP solver could be run (last error: {last_error}). Install 'highspy' or CBC.")
 
 
-def add_obstacle_avoidance(prob, t, x_t, y_t, obstacles, margin, big_mx, big_my):
+MAX_ROUTE_MARGIN = 25.0  # larger than any margin + clearance of a route
+
+def add_obstacle_avoidance(prob, t, x_t, y_t, obstacles, margin, big_mx, big_my, route=None, clearance=0.0):
     """Keep the point (x_t, y_t) at the step t outside every obstacle inflated by `margin` (big-M constraints).
 
     For each obstacle four binaries b1..b4 are created and exactly one of them must be 0 (their sum is 3). A binary
     equal to 0 switches ON the constraint it belongs to, a binary equal to 1 relaxes it by the big-M. So the point must
     be (b1) left of, (b2) right of, (b3) below or (b4) above the obstacle, in each case by at least `margin`.
     big_mx / big_my only have to exceed the coordinate range of the workspace.
+
+    With a route (routes.plan_route: one (side, margin) per obstacle) only two sides are allowed: left or above for side "1", below or
+    right for side "0". One binary is enough then, which also makes the problem much easier to solve.
+
+    clearance (only with a route) asks for that much extra distance, but softly: the returned list holds, per obstacle, by how much the
+    extra distance is missed (0 .. clearance). The caller adds these values to the objective.
     """
+    missed = []
+    if route is not None:
+        for (x1, y1, x2, y2), (side, m) in zip(obstacles, route):
+            b = pulp.LpVariable(f"obs_{t}_{x1}_{y1}_{x2}_{y2}_b", cat="Binary")
+            if clearance > 0:
+                miss = pulp.LpVariable(f"miss_{t}_{x1}_{y1}_{x2}_{y2}", lowBound=0.0, upBound=clearance)
+                missed.append(miss)
+                m = m + clearance - miss
+            # The big-M terms cover the largest possible margin.
+            wide_x, wide_y = big_mx + 2 * MAX_ROUTE_MARGIN, big_my + 2 * MAX_ROUTE_MARGIN
+            if side == "1":
+                prob += x_t <= x1 - m + wide_x * b
+                prob += y_t >= y2 + m - wide_y * (1 - b)
+            else:
+                prob += y_t <= y1 - m + wide_y * b
+                prob += x_t >= x2 + m - wide_x * (1 - b)
+        return missed
     for (x1, y1, x2, y2) in obstacles:
         b1 = pulp.LpVariable(f"obs_{t}_{x1}_{y1}_{x2}_{y2}_b1", cat="Binary")
         b2 = pulp.LpVariable(f"obs_{t}_{x1}_{y1}_{x2}_{y2}_b2", cat="Binary")

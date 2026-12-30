@@ -22,12 +22,14 @@ import time
 from z3 import *
 
 from config import (
-    OPTIMIZE, MARGIN, TIME_BOUND, MAX_INSTANCES, EPSILON, SEED, NUM_WORKERS,
+    OPTIMIZE, MARGIN, GOAL_MARGIN, TIME_BOUND, MAX_INSTANCES, EPSILON, SEED, NUM_WORKERS,
     START_REGION, GOAL_REGION, OBSTACLES,
+    PATH_LENGTH, PATH_W_DIST,
     SIMPLE_DT as DT, SIMPLE_T as T, SIMPLE_VMIN as VMIN, SIMPLE_VMAX as VMAX,
     INPUT_FILE_SIMPLE as INPUT_FILE, OUTPUT_FILE_SIMPLE as OUTPUT_FILE
 )
 from common import box_ranges, generate_points, run_generation
+from routes import plan_route
 
 # Z3 condition: the point (x, y) lies inside the closed rectangle rect = (x1, y1, x2, y2).
 def inside_rect(x, y, rect):
@@ -38,6 +40,11 @@ def inside_rect(x, y, rect):
 def outside_rect(x, y, rect, margin=0.0):
     x1, y1, x2, y2 = rect
     return Or(x < x1 - margin, x > x2 + margin, y < y1 - margin, y > y2 + margin)
+
+# Z3 condition with a route (routes.plan_route): left of or above the obstacle (side "1"), below or right of it (side "0").
+def on_side(x, y, rect, side, margin):
+    x1, y1, x2, y2 = rect
+    return Or(x <= x1 - margin, y >= y2 + margin) if side == "1" else Or(y <= y1 - margin, x >= x2 + margin)
 
 # Reads the value of a Z3 variable from a model as a plain Python number (Z3 stores exact rationals).
 def get_val(model, var):
@@ -54,6 +61,15 @@ def linearizer(opt, expr, prefix, step):
     opt.add(var >= expr)
     opt.add(var >= -expr)
     opt.add(var >= 0)
+    return var
+
+# Euclidean length of a step from |dx| and |dy|, as a linear problem: the longest projection onto a few directions between 0 and 90 deg.
+# With a direction every 22.5 deg the value is at most 2% too small.
+def euclidean(opt, adx, ady, step, directions=4):
+    var = Real(f"len_{step}")
+    for k in range(directions + 1):
+        angle = k * math.pi / 2 / directions
+        opt.add(var >= round(math.cos(angle), 4) * adx + round(math.sin(angle), 4) * ady)
     return var
 
 # Worker entry point for multiprocessing.Pool: unpacks (index, (x, y)), solves that start point and returns
@@ -74,9 +90,14 @@ def solve_instance(args):
     )
     return (i, result)
 
+# Same for a recovery trajectory (recovery.py): the start state and the route are given.
+def solve_recovery(args):
+    i, (state, route, _) = args
+    return (i, simple_solver(TIME_BOUND, DT, VMIN, VMAX, MARGIN, (state[0], state[1], state[0], state[1]), GOAL_REGION, OBSTACLES, OPTIMIZE, route))
+
 # Builds and solves the SMT problem for ONE start region and returns a dict with one entry per CSV column.
 # Build/solve/total timings are measured in milliseconds. The encoding is the same as in Controllers/smt_simple.py.
-def simple_solver(time_bound, dt, vmin, vmax, margin, start, goal, obstacles, optimize=True):
+def simple_solver(time_bound, dt, vmin, vmax, margin, start, goal, obstacles, optimize=True, route=None):
     start_time = time.time()
     # Number of time steps (horizon / step size, rounded up).
     T_local = math.ceil(time_bound / dt)
@@ -89,29 +110,38 @@ def simple_solver(time_bound, dt, vmin, vmax, margin, start, goal, obstacles, op
     vx = [Real(f"vx_{t}") for t in range(T_local)]
     vy = [Real(f"vy_{t}") for t in range(T_local)]
 
-    # Start inside the (single-point) start region, end inside the goal region.
+    # Start inside the (single-point) start region, end inside the goal region (GOAL_MARGIN away from its border).
+    gx1, gy1, gx2, gy2 = goal
+    target = (gx1 + GOAL_MARGIN, gy1 + GOAL_MARGIN, gx2 - GOAL_MARGIN, gy2 - GOAL_MARGIN)
     opt.add(inside_rect(x[0], y[0], start))
-    opt.add(inside_rect(x[T_local], y[T_local], goal))
+    opt.add(inside_rect(x[T_local], y[T_local], target))
 
     step_lengths = []
+    # The route that belongs to this start (None = free choice), unless one is given.
+    route = route or plan_route(start[0], start[1])
     # For every state: stay in the workspace box and outside the inflated obstacles. For every control: respect the
     # velocity bounds and the dynamics. Also collect the per-step path length |dx| + |dy| for the objective.
     for t in range(T_local+1):
         opt.add(x[t] >= start[0], x[t] <= goal[2])
         opt.add(y[t] >= start[1], y[t] <= goal[3])
-        for rect in obstacles:
-            opt.add(outside_rect(x[t], y[t], rect, margin))
+        for k, rect in enumerate(obstacles):
+            opt.add(outside_rect(x[t], y[t], rect, margin) if route is None else on_side(x[t], y[t], rect, *route[k]))
         if t < T_local:
             opt.add(vx[t] >= vmin, vx[t] <= vmax)
             opt.add(vy[t] >= vmin, vy[t] <= vmax)
             opt.add(x[t+1] == x[t] + vx[t] * dt)
             opt.add(y[t+1] == y[t] + vy[t] * dt)
-            step_lengths.append(linearizer(opt, x[t+1] - x[t], "adx", t) + linearizer(opt, y[t+1] - y[t], "ady", t))
+            adx, ady = linearizer(opt, x[t+1] - x[t], "adx", t), linearizer(opt, y[t+1] - y[t], "ady", t)
+            if PATH_LENGTH == "euclidean":
+                step_lengths.append(euclidean(opt, adx, ady, t))
+            else:
+                step_lengths.append(adx + ady)
 
-    # Objective: minimise the total (Manhattan) path length when optimize is True.
+    # Objective: minimise the total path length (config.PATH_LENGTH) when optimize is True. The small second term (distance left to the far
+    # corner of the goal region, also Manhattan) keeps the point moving without pauses.
     total_path_length = Sum(step_lengths)
     if optimize:
-        opt.minimize(total_path_length)
+        opt.minimize(total_path_length + PATH_W_DIST * Sum([(gx2 - x[t]) + (gy2 - y[t]) for t in range(1, T_local+1)]))
 
     # Solve and time it (the 'build time' is everything before this point).
     solve_start = time.time()
@@ -129,7 +159,10 @@ def simple_solver(time_bound, dt, vmin, vmax, margin, start, goal, obstacles, op
         model = opt.model()
         trajectory = [(get_val(model, x[t]), get_val(model, y[t])) for t in range(T_local+1)]
         velocities = [(get_val(model, vx[t]), get_val(model, vy[t])) for t in range(T_local)]
-        trajectory_length = get_val(model, total_path_length)
+        if PATH_LENGTH == "euclidean":
+            trajectory_length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(trajectory, trajectory[1:]))
+        else:
+            trajectory_length = get_val(model, total_path_length)
         data_points = [{
             "t": t,
             "x": trajectory[t][0],
@@ -169,3 +202,6 @@ if __name__ == "__main__":
     # One start point per instance. The enumerate index becomes the CSV row number.
     initial_points = generate_points(box_ranges(START_REGION), MAX_INSTANCES, EPSILON, seed=SEED)
     run_generation(solve_instance, initial_points, INPUT_FILE, OUTPUT_FILE, NUM_WORKERS)
+    # Imported here because recovery.py itself imports this file.
+    from recovery import run_recovery
+    run_recovery("simple", solve_recovery, INPUT_FILE, OUTPUT_FILE)

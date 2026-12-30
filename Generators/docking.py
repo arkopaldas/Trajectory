@@ -37,6 +37,7 @@ from config import (
     INPUT_FILE_DOCKING as INPUT_FILE, OUTPUT_FILE_DOCKING as OUTPUT_FILE
 )
 from common import box_ranges, generate_points, run_generation, solve_problem, add_obstacle_avoidance, add_abs, value
+from routes import plan_route
 
 # Worker entry point for multiprocessing.Pool: unpacks (index, (x, y, vx, vy)), solves from that start state and returns
 # (index, result_dict) so the results can be re-ordered after imap_unordered.
@@ -59,9 +60,15 @@ def solve_instance(args):
     )
     return (i, result)
 
+# Same for a recovery trajectory (recovery.py): the start state and the route are given.
+def solve_recovery(args):
+    i, (state, route, _) = args
+    return (i, docking_solver(TIME_BOUND, DT, N_ORBIT, AMAX, VMAX, VDOCK, HOLD, W_DIST, MARGIN, state, GOAL_REGION, OBSTACLES, OPTIMIZE,
+                              route))
+
 # Builds and solves the MILP for ONE start state (x0, y0, vx0, vy0) and returns a dict with one entry per CSV column.
 # Timings are in milliseconds: build = model construction, solve = solver call, total = both.
-def docking_solver(time_bound, dt, n_orbit, amax, vmax, vdock, hold, w_dist, margin, start, goal, obstacles, optimize=True):
+def docking_solver(time_bound, dt, n_orbit, amax, vmax, vdock, hold, w_dist, margin, start, goal, obstacles, optimize=True, route=None):
     start_time = time.time()
     T_local = math.ceil(time_bound / dt)
 
@@ -73,6 +80,9 @@ def docking_solver(time_bound, dt, n_orbit, amax, vmax, vdock, hold, w_dist, mar
     # Big-M constants for the obstacle constraints: larger than any coordinate inside the workspace.
     Mx = gx2
     My = gy2
+
+    # The route that belongs to this start (None = free choice), unless one is given.
+    route = route or plan_route(start[0], start[1])
 
     prob = pulp.LpProblem("MILP_Docking_Planner", pulp.LpMinimize)
 
@@ -110,7 +120,7 @@ def docking_solver(time_bound, dt, n_orbit, amax, vmax, vdock, hold, w_dist, mar
     for t in range(T_local+1):
         # Obstacle avoidance (big-M, see common.add_obstacle_avoidance): left of / right of / below / above every keep-out zone
         # by at least `margin`.
-        add_obstacle_avoidance(prob, t, x[t], y[t], obstacles, margin, Mx, My)
+        add_obstacle_avoidance(prob, t, x[t], y[t], obstacles, margin, Mx, My, route)
         # Distance to the goal centre (only used by the objective).
         add_abs(prob, dx[t], x[t] - GX)
         add_abs(prob, dy[t], y[t] - GY)
@@ -202,3 +212,6 @@ if __name__ == "__main__":
     initial_states = generate_points(box_ranges(START_REGION) + [(-V0MAX, V0MAX), (-V0MAX, V0MAX)],
                                      MAX_INSTANCES, EPSILON, seed=SEED)
     run_generation(solve_instance, initial_states, INPUT_FILE, OUTPUT_FILE, NUM_WORKERS)
+    # Imported here because recovery.py itself imports this file.
+    from recovery import run_recovery
+    run_recovery("docking", solve_recovery, INPUT_FILE, OUTPUT_FILE)

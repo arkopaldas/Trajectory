@@ -35,8 +35,61 @@ from multiprocessing import cpu_count
 # =====================================================================================================================
 # True: every instance minimises its objective (path length, fuel, ...). False: any feasible trajectory is accepted (faster).
 OPTIMIZE = True
-# Clearance kept around every obstacle (the obstacle rectangle is inflated by this much).
+
+# ---- SAFETY MARGINS: how far inside each limit the expert plans. Change any of them here; 0 = no margin for that limit. ----
+# A larger margin gives the network more room for small errors. The task itself does not change: the CSV stores the true regions and
+# limits, and the networks are judged by them. After a change the dataset has to be generated and the network trained again.
+#
+# OBSTACLES (Simple, Unicycle, Docking): distance to every obstacle, in board units / m. Always part of the project.
 MARGIN = 2.5
+# GOAL REGION (Simple, Unicycle): distance of the last state to the border of the goal region, in board units. Must stay below half the
+# width of the region (5). With 0 the paths end exactly on the corner (90, 90), and a small error of the network misses the goal.
+GOAL_MARGIN = 2.5
+# TRACK ENDS (Cart-pole): distance to both ends of the track, in m. Starts closer than twice this distance to the left end use half of
+# their start distance instead (otherwise the pole could not be caught there). With 0 the plan may touch the end of the track.
+POLE_TRACK_MARGIN = 1.0
+# COMING TO REST (Cart-pole): a fraction from 0 to below 1, because speed, angle and angular rate have different units. The plan ends
+# within (1 - POLE_REST_MARGIN) times the terminal limits POLE_TERM_V, POLE_TERM_TH and POLE_TERM_W: 0.9 = within 10% of them, 0 = the
+# full limits (the plan then arrives with the highest speed that still counts as 'at rest').
+POLE_REST_MARGIN = 0.9
+
+# Not a setting: ../Neural Networks/make_test_set.py sets the environment variable PLANNING_MARGINS=0 to solve the original problem for
+# its reference cost. That sets the last three margins to 0 for this one run, whatever is written above; MARGIN stays.
+if os.getenv("PLANNING_MARGINS") == "0":
+    GOAL_MARGIN = POLE_TRACK_MARGIN = POLE_REST_MARGIN = 0.0
+
+# ---- PATH LENGTH AND ROUTES (Simple, Unicycle, Docking) ----
+# PATH_LENGTH: what Simple and Unicycle minimise. "manhattan" = |dx| + |dy| (L1, fast to solve), "euclidean" = the distance that is really
+# driven (more than ten times slower for simple, and for the unicycle without PATH_W_DIST and ROUTE_CLEARANCE). Every path that only goes right and up has the SAME Manhattan length; the assigned routes below keep the
+# expert from taking long detours.
+PATH_LENGTH = os.getenv("PATH_LENGTH", "manhattan")
+# A small extra cost for the distance that is still left at every step (Simple, Unicycle; like DOCK_W_DIST for docking). The expert then drives
+# without pauses and waits in the goal.
+PATH_W_DIST = 0.05
+# ROUTE_COUNT: number of different routes through the obstacles. The start region is cut into that many strips and each strip gets its own
+# route (routes.py). 1 = one route for all starts, 0 = no rule, the expert takes whatever is cheapest from its own start (slow with the unicycle).
+ROUTE_COUNT = int(os.getenv("ROUTE_COUNT", "4"))
+# ROUTE_DETOUR: no route may be longer than this many times the shortest one.
+ROUTE_DETOUR = 1.10
+# ROUTE_LANE: distance between two routes that pass the same corner but part later, in board units / m.
+ROUTE_LANE = 4.0
+# ROUTE_CLEARANCE (Unicycle): extra distance to the obstacles on top of MARGIN, in board units, kept only where it costs little: every unit that is
+# missed at a step costs as much as ROUTE_CLEARANCE_COST units of path. The unicycle moves up to 9 units per step, so a network cuts corners
+# more easily than in the other models. In a narrow passage the path then runs along the middle. 0 = off.
+ROUTE_CLEARANCE = 2.5
+ROUTE_CLEARANCE_COST = 1.0
+# RECOVERY: extra trajectories per normal one that start next to the expert's paths and show how to get back (recovery.py), per model. 0 = none.
+# Needs ROUTE_COUNT >= 1. RECOVERY_DISTANCE: how far from the path they start at most, in board units / m.
+RECOVERY = {"simple": 1, "unicycle": 1, "docking": 1}
+RECOVERY_DISTANCE = 6.0
+# BORDER_STARTS: extra trajectories per normal one that start inside the start region, at most BORDER_DISTANCE from the border between two
+# strips. That is where a network has to decide between two routes, and where nearly all remaining failures of the unicycle begin.
+BORDER_STARTS = {"simple": 0, "unicycle": 1, "docking": 0}
+BORDER_DISTANCE = 1.0
+if os.getenv("PLANNING_MARGINS") == "0":
+    RECOVERY = BORDER_STARTS = {}
+    ROUTE_CLEARANCE = 0.0
+
 # Planning horizon in seconds for the simple model. Steps = ceil(TIME_BOUND / DT).
 TIME_BOUND = 60.0
 # The unicycle gets a longer horizon (it can only move forward, so it needs more steps to turn and reach the goal).
@@ -52,7 +105,7 @@ MAX_INSTANCES = int(os.getenv("MAX_INSTANCES", "1000"))
 # the points still fit into the 10 x 10 start region.
 EPSILON = 10 / MAX_INSTANCES
 # Seed of the random start-state generator (None = a different dataset every run; an integer = reproducible start states).
-SEED = None
+SEED = int(os.environ["SEED"]) if os.getenv("SEED") else None
 # Number of parallel solver processes. Lower it on a weak machine (each worker builds its own solver model, so RAM grows with it).
 NUM_WORKERS = cpu_count()
 # Wall-clock limit in seconds for ONE instance of the PuLP based models (unicycle, docking, cart-pole). If the limit is hit
@@ -63,6 +116,10 @@ SOLVER_TIME_LIMIT = 60
 # points are drawn; every trajectory begins at one of them.
 START_REGION = (0, 0, 10, 10)
 GOAL_REGION = (90, 90, 100, 100)
+if not 0.0 <= GOAL_MARGIN < min(GOAL_REGION[2] - GOAL_REGION[0], GOAL_REGION[3] - GOAL_REGION[1]) / 2:
+    raise ValueError("GOAL_MARGIN must be at least 0 and below half the width of the goal region")
+if not (0.0 <= POLE_REST_MARGIN < 1.0 and POLE_TRACK_MARGIN >= 0.0 and MARGIN >= 0.0):
+    raise ValueError("Margins must not be negative, and POLE_REST_MARGIN must be below 1")
 OBSTACLES = [
     (20.0, 20.0, 30.0, 30.0),
     (40.0, 20.0, 50.0, 30.0),
@@ -97,6 +154,9 @@ UNICYCLE_DTHETA = 45 * DEG2RAD
 UNICYCLE_VMIN, UNICYCLE_VMAX = 0.0, UNICYCLE_DT
 UNICYCLE_WMIN, UNICYCLE_WMAX = -90.0 * DEG2RAD, 90.0 * DEG2RAD
 UNICYCLE_THMIN, UNICYCLE_THMAX = -22.5 * DEG2RAD, 112.5 * DEG2RAD
+# Start heading. True: drawn at random from the whole heading range, like the start position. False: the expert picks the heading it likes
+# best, so nearly all starts have the same one and a network never learns to start with another.
+UNICYCLE_RANDOM_HEADING = True
 
 # =====================================================================================================================
 # 2c. DOCKING model (2D spacecraft docking, Clohessy-Wiltshire relative motion)
@@ -162,6 +222,7 @@ POLE_TERM_V, POLE_TERM_TH, POLE_TERM_W = 0.1, 0.02, 0.05
 # Hold window: the terminal condition must hold in the LAST POLE_HOLD states (>= 1), not only in the final one (same
 # reason as DOCK_HOLD: the plan has to come to rest and wait, instead of braking on the very last step).
 POLE_HOLD = 12
+# (The margins POLE_TRACK_MARGIN and POLE_REST_MARGIN are in section 1, SAFETY MARGINS.)
 # Objective (L1): W_EFFORT * sum |F|/FMAX  +  W_DIST * sum |x - xg| / track_length  +  W_TILT * sum |theta| / THMAX,
 # i.e. three dimensionless terms. The distance term makes the cart go to the goal instead of using the whole horizon.
 # (W_DIST = 1 arrives with margin to the speed and tilt limits; W_DIST >= 3 drives the plan into those limits.)
@@ -183,7 +244,8 @@ POLE_W0MIN, POLE_W0MAX = 0.0, 0.0      # rad/s
 # OUTPUT: Datasets/Results/<MAX_INSTANCES> Trajectories/<Model> Model Result.csv
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INPUT_PATH = os.path.join(BASE_DIR, "..", "Datasets", "Schemas") + os.sep
-OUTPUT_PATH = os.path.join(BASE_DIR, "..", "Datasets", "Results", f"{MAX_INSTANCES} Trajectories") + os.sep
+# The environment variable OUTPUT_FOLDER (a full path) replaces the output folder; ../Neural Networks/make_test_set.py uses it for Datasets/Test.
+OUTPUT_PATH = os.getenv("OUTPUT_FOLDER", os.path.join(BASE_DIR, "..", "Datasets", "Results", f"{MAX_INSTANCES} Trajectories")) + os.sep
 
 INPUT_FILE_SIMPLE = os.path.join(INPUT_PATH, "Simple Model Dataset Schema.csv")
 OUTPUT_FILE_SIMPLE = os.path.join(OUTPUT_PATH, "Simple Model Result.csv")

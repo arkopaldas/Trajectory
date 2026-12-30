@@ -44,7 +44,7 @@ from config import (
     POLE_VMAX as VMAX, POLE_WMAX as WMAX, POLE_THMAX as THMAX, POLE_THETA_BINS as BINS,
     POLE_V0MIN as V0MIN, POLE_V0MAX as V0MAX, POLE_TH0MIN as TH0MIN, POLE_TH0MAX as TH0MAX,
     POLE_W0MIN as W0MIN, POLE_W0MAX as W0MAX,
-    POLE_TERM_V as TERM_V, POLE_TERM_TH as TERM_TH, POLE_TERM_W as TERM_W, POLE_HOLD as HOLD,
+    POLE_TERM_V as TERM_V, POLE_TERM_TH as TERM_TH, POLE_TERM_W as TERM_W, POLE_HOLD as HOLD, POLE_TRACK_MARGIN as TRACK_MARGIN, POLE_REST_MARGIN as REST_MARGIN,
     POLE_W_EFFORT as W_EFFORT, POLE_W_DIST as W_DIST, POLE_W_TILT as W_TILT,
     INPUT_FILE_CARTPOLE as INPUT_FILE, OUTPUT_FILE_CARTPOLE as OUTPUT_FILE
 )
@@ -140,22 +140,29 @@ def cartpole_solver(time_bound, dt, cart_mass, pole_mass, pole_length, gravity, 
         z = {(t, k): pulp.LpVariable(f"z_{t}_{k}", lowBound=-thmax, upBound=thmax) for t in range(T_local) for k in range(K)}
         u = {(t, k): pulp.LpVariable(f"u_{t}_{k}", lowBound=-fmax, upBound=fmax) for t in range(T_local) for k in range(K)}
 
+    # Planning margin at both ends of the track (config.POLE_TRACK_MARGIN).
+    left = track[0] + min(TRACK_MARGIN, 0.5 * (start[0] - track[0]))
+    for t in range(1, T_local+1):
+        prob += x[t] >= left
+        prob += x[t] <= track[1] - TRACK_MARGIN
+
     # Initial state: fixed to the start state of this instance.
     prob += x[0] == start[0]
     prob += v[0] == start[1]
     prob += th[0] == start[2]
     prob += w[0] == start[3]
 
-    # Terminal condition, held for the last `hold` states: cart in the goal range, (almost) at rest and upright.
+    # Terminal condition, held for the last `hold` states: cart in the goal range, (almost) at rest (within 1 - REST_MARGIN times the limits) and upright.
+    rest = round(1.0 - REST_MARGIN, 12)
     for t in range(T_local - hold + 1, T_local+1):
         prob += x[t] >= goal_x[0]
         prob += x[t] <= goal_x[1]
-        prob += v[t] >= -term_v
-        prob += v[t] <= term_v
-        prob += th[t] >= -term_th
-        prob += th[t] <= term_th
-        prob += w[t] >= -term_w
-        prob += w[t] <= term_w
+        prob += v[t] >= -term_v * rest
+        prob += v[t] <= term_v * rest
+        prob += th[t] >= -term_th * rest
+        prob += th[t] <= term_th * rest
+        prob += w[t] >= -term_w * rest
+        prob += w[t] <= term_w * rest
 
     # Per-step constraints.
     for t in range(T_local+1):
