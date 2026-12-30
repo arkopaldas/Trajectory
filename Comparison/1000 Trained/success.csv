@@ -1,0 +1,55 @@
+model,policy,criterion,share
+Simple,"expert controls, open loop",reaches the goal region and stays,1.0
+Simple,"expert controls, open loop",never enters an obstacle,1.0
+Simple,"expert controls, open loop",stays on the board,1.0
+Simple,"expert controls, open loop",ALL criteria,1.0
+Simple,PIBC,reaches the goal region and stays,1.0
+Simple,PIBC,never enters an obstacle,0.989
+Simple,PIBC,stays on the board,1.0
+Simple,PIBC,ALL criteria,0.989
+Simple,BC,reaches the goal region and stays,1.0
+Simple,BC,never enters an obstacle,0.994
+Simple,BC,stays on the board,1.0
+Simple,BC,ALL criteria,0.994
+Unicycle,"expert controls, open loop",reaches the goal region and stays,0.0
+Unicycle,"expert controls, open loop",never enters an obstacle,0.095
+Unicycle,"expert controls, open loop",stays on the board,0.0
+Unicycle,"expert controls, open loop",ALL criteria,0.0
+Unicycle,PIBC,reaches the goal region and stays,1.0
+Unicycle,PIBC,never enters an obstacle,0.963
+Unicycle,PIBC,stays on the board,0.999
+Unicycle,PIBC,ALL criteria,0.962
+Unicycle,BC,reaches the goal region and stays,0.104
+Unicycle,BC,never enters an obstacle,0.309
+Unicycle,BC,stays on the board,0.25
+Unicycle,BC,ALL criteria,0.002
+Docking,"expert controls, open loop",reaches the goal region,1.0
+Docking,"expert controls, open loop",never enters an obstacle,1.0
+Docking,"expert controls, open loop",stays on the board,1.0
+Docking,"expert controls, open loop",docks softly (speed within VDOCK),1.0
+Docking,"expert controls, open loop",ALL criteria,1.0
+Docking,PIBC,reaches the goal region,1.0
+Docking,PIBC,never enters an obstacle,0.964
+Docking,PIBC,stays on the board,1.0
+Docking,PIBC,docks softly (speed within VDOCK),1.0
+Docking,PIBC,ALL criteria,0.964
+Docking,BC,reaches the goal region,1.0
+Docking,BC,never enters an obstacle,0.966
+Docking,BC,stays on the board,1.0
+Docking,BC,docks softly (speed within VDOCK),1.0
+Docking,BC,ALL criteria,0.966
+Cartpole,"expert controls, open loop",reaches the goal range,1.0
+Cartpole,"expert controls, open loop","rests upright (|v|, |theta|, |omega| within the terminal limits)",0.0
+Cartpole,"expert controls, open loop",pole never leans beyond THMAX,0.0
+Cartpole,"expert controls, open loop",stays on the track,0.9946524064171123
+Cartpole,"expert controls, open loop",ALL criteria,0.0
+Cartpole,PIBC,reaches the goal range,1.0
+Cartpole,PIBC,"rests upright (|v|, |theta|, |omega| within the terminal limits)",0.9914438502673797
+Cartpole,PIBC,pole never leans beyond THMAX,1.0
+Cartpole,PIBC,stays on the track,0.948663101604278
+Cartpole,PIBC,ALL criteria,0.948663101604278
+Cartpole,BC,reaches the goal range,1.0
+Cartpole,BC,"rests upright (|v|, |theta|, |omega| within the terminal limits)",0.1925133689839572
+Cartpole,BC,pole never leans beyond THMAX,1.0
+Cartpole,BC,stays on the track,0.8502673796791443
+Cartpole,BC,ALL criteria,0.1572192513368984
